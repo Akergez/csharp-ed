@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Publishes the Roslyn/MSBuild backend as a framework-dependent build.
+#
+# The published DLL is RID-independent: the same output runs on Windows, macOS,
+# and Linux as `dotnet exec <dir>/Zed.SolutionService.dll`. Runtime-specific
+# self-contained bundles are not produced; the .NET runtime comes from the
+# user's .NET SDK installation.
+set -euo pipefail
+
+backend_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../crates/solution/backend" && pwd)"
+output_dir="${1:-${backend_dir}/build/publish}"
+configuration="${CONFIGURATION:-Release}"
+
+dotnet="${DOTNET:-dotnet}"
+
+version="$("${dotnet}" msbuild "${backend_dir}/Zed.SolutionService/Zed.SolutionService.csproj" \
+    -getProperty:Version -nologo -v:q)"
+target_framework="$("${dotnet}" msbuild "${backend_dir}/Zed.SolutionService/Zed.SolutionService.csproj" \
+    -getProperty:TargetFramework -nologo -v:q)"
+
+rm -rf "${output_dir}"
+mkdir -p "${output_dir}"
+
+# Deterministic, framework-dependent, no apphost: the host is `dotnet`.
+"${dotnet}" publish "${backend_dir}/Zed.SolutionService/Zed.SolutionService.csproj" \
+    --configuration "${configuration}" \
+    --output "${output_dir}" \
+    --nologo \
+    -p:UseAppHost=false \
+    -p:SelfContained=false \
+    -p:Deterministic=true \
+    -p:ContinuousIntegrationBuild=true
+
+cat > "${output_dir}/backend-version.json" <<EOF
+{
+  "version": "${version}",
+  "protocolVersion": 1,
+  "targetFramework": "${target_framework}",
+  "frameworkDependent": true,
+  "entryPoint": "Zed.SolutionService.dll"
+}
+EOF
+
+# The archive is produced once and is valid on every supported OS, since the
+# managed DLL does not depend on a runtime identifier.
+archive="${output_dir}/zed-solution-service-${version}-any.zip"
+if command -v zip >/dev/null 2>&1; then
+    (cd "${output_dir}" && zip -q -r "${archive}" . -x "${archive}")
+elif command -v python3 >/dev/null 2>&1; then
+    python3 - "${output_dir}" "${archive}" <<'PY'
+import os, sys, zipfile
+source, archive = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(source):
+        for name in files:
+            path = os.path.join(root, name)
+            if os.path.abspath(path) == os.path.abspath(archive):
+                continue
+            zf.write(path, os.path.relpath(path, source))
+PY
+fi
+
+echo "Published Zed.SolutionService ${version} (${target_framework}) to ${output_dir}"

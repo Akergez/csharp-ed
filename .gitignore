@@ -62,3 +62,13 @@ crates/docs_preprocessor/actions.json
 
 .local*
 .cache
+
+# Roslyn solution backend build artifacts
+crates/solution/backend/build/
+crates/solution/backend/Zed.SolutionService/bin/
+crates/solution/backend/Zed.SolutionService/obj/
+crates/solution/backend/Zed.SolutionService.Tests/bin/
+crates/solution/backend/Zed.SolutionService.Tests/obj/
+crates/solution/backend/TestResults/
+crates/solution/backend/fixtures/**/bin/
+crates/solution/backend/fixtures/**/obj/
