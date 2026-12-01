@@ -234,8 +234,17 @@ impl LanguageRegistry {
         self.update_extension_languages(languages_to_remove, grammars_to_remove, Vec::new());
     }
 
+    /// Removes a previously registered extension-provided language server adapter.
+    /// Built-in adapters are never removed.
     pub fn remove_lsp_adapter(&self, language_name: &LanguageName, name: &LanguageServerName) {
         let mut state = self.state.write();
+        let Some(existing_adapter) = state.all_lsp_adapters.get(name) else {
+            return;
+        };
+        if !existing_adapter.adapter.is_extension() {
+            log::warn!("not removing builtin language server adapter {name:?}");
+            return;
+        }
         if let Some(adapters) = state.lsp_adapters.get_mut(language_name) {
             adapters.retain(|adapter| &adapter.name != name)
         }
@@ -1297,6 +1306,97 @@ mod tests {
             language.config.matcher.path_suffixes,
             vec!["native".to_string()]
         );
+    }
+
+    struct TestLspAdapter {
+        name: &'static str,
+        is_extension: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LspAdapter for TestLspAdapter {
+        fn name(&self) -> LanguageServerName {
+            LanguageServerName(self.name.into())
+        }
+
+        fn is_extension(&self) -> bool {
+            self.is_extension
+        }
+    }
+
+    impl crate::LspInstaller for TestLspAdapter {
+        type BinaryVersion = ();
+
+        async fn fetch_latest_server_version(
+            &self,
+            _delegate: &Arc<dyn crate::LspAdapterDelegate>,
+            _use_bundled: bool,
+            _cx: &mut gpui::AsyncApp,
+        ) -> anyhow::Result<Self::BinaryVersion> {
+            anyhow::bail!("test lsp adapter does not install")
+        }
+
+        async fn check_if_user_installed(
+            &self,
+            _delegate: &Arc<dyn crate::LspAdapterDelegate>,
+            _toolchain: Option<crate::Toolchain>,
+            _cx: &gpui::AsyncApp,
+        ) -> Option<lsp::LanguageServerBinary> {
+            None
+        }
+
+        fn fetch_server_binary(
+            &self,
+            _version: Self::BinaryVersion,
+            _container_dir: PathBuf,
+            _delegate: &Arc<dyn crate::LspAdapterDelegate>,
+        ) -> impl Send + Future<Output = anyhow::Result<lsp::LanguageServerBinary>> + use<>
+        {
+            async { anyhow::bail!("test lsp adapter does not install") }
+        }
+
+        async fn cached_server_binary(
+            &self,
+            _container_dir: PathBuf,
+            _delegate: &dyn crate::LspAdapterDelegate,
+        ) -> Option<lsp::LanguageServerBinary> {
+            None
+        }
+    }
+
+    #[gpui::test]
+    fn test_extension_lsp_adapter_does_not_replace_or_remove_builtin(cx: &mut TestAppContext) {
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let language = LanguageName::new_static("CSharp");
+        let server_name = LanguageServerName("roslyn".into());
+
+        registry.register_lsp_adapter(
+            language.clone(),
+            Arc::new(TestLspAdapter {
+                name: "roslyn",
+                is_extension: false,
+            }),
+        );
+        registry.register_lsp_adapter(
+            language.clone(),
+            Arc::new(TestLspAdapter {
+                name: "roslyn",
+                is_extension: true,
+            }),
+        );
+
+        let adapter = registry
+            .lsp_adapter(&language, &server_name)
+            .expect("builtin adapter should be registered");
+        assert!(!adapter.adapter.is_extension());
+        assert_eq!(registry.lsp_adapters(&language).len(), 1);
+
+        registry.remove_lsp_adapter(&language, &server_name);
+
+        let adapter = registry
+            .lsp_adapter(&language, &server_name)
+            .expect("builtin adapter must not be removed");
+        assert!(!adapter.adapter.is_extension());
     }
 
     #[gpui::test]

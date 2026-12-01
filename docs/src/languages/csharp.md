@@ -5,13 +5,36 @@ description: "Configure C# language support in Zed, including language servers, 
 
 # C#
 
-C# support is available through the [C# extension](https://github.com/zed-extensions/csharp).
+C# support is built into Zed. Tree-sitter parsing, semantic tokens, language
+servers, tasks, and debugging are available without installing the C# extension.
 
 - Tree-sitter: [tree-sitter/tree-sitter-c-sharp](https://github.com/tree-sitter/tree-sitter-c-sharp)
-- Language Servers:
+- Language Servers (Roslyn is enabled by default):
   - [roslyn-language-server](https://www.nuget.org/packages/roslyn-language-server#readme)
   - [csharp-ls](https://github.com/razzmatazz/csharp-language-server)
   - [OmniSharp/omnisharp-roslyn](https://github.com/OmniSharp/omnisharp-roslyn)
+
+If you have the [C# extension](https://github.com/zed-extensions/csharp)
+installed, you don't need to remove it, but its C# support does not load:
+built-in support takes precedence and extension registrations with the same
+IDs (`roslyn`, `csharp-ls`, `omnisharp`, `netcoredbg`, `dotnet`) are ignored
+and never replace or remove the built-in entries.
+
+## .NET SDK
+
+Roslyn and csharp-ls are NuGet packages that run on the .NET runtime. You
+need the [.NET SDK](https://dotnet.microsoft.com/en-us/download) on your
+`PATH` (for example, `dotnet` on Linux/macOS or `dotnet.exe` on Windows).
+Roslyn is downloaded automatically and runs via the `dotnet` host; csharp-ls
+is downloaded as a NuGet package. OmniSharp is self-contained and does not
+require the SDK.
+
+Debugging with netcoredbg (see [Debugging](#debugging)) also requires the .NET
+SDK, since it builds projects with `dotnet build`.
+
+The C# language name used in settings is "CSharp", not "C#".
+
+## Language Servers
 
 Roslyn is enabled by default. To switch to csharp-ls or OmniSharp, add the following to your Zed settings file:
 
@@ -24,8 +47,6 @@ Roslyn is enabled by default. To switch to csharp-ls or OmniSharp, add the follo
   }
 }
 ```
-
-Note: the language name used in settings is "CSharp", not "C#".
 
 ## Configuration
 
@@ -41,8 +62,8 @@ Roslyn can be configured with the following language server settings:
           "dotnet_search_reference_assemblies": true
         },
         "csharp|type_members": {
-          "dotnet_member_insertion_location": "atTheEnd", // or "withOtherMembersOfTheSameKind"
-          "dotnet_property_generation_behavior": "preferThrowingProperties" // or "preferAutoProperties"
+          "dotnet_member_insertion_location": "atTheEnd",
+          "dotnet_property_generation_behavior": "preferThrowingProperties"
         },
         "csharp|completion": {
           "dotnet_show_name_completion_suggestions": true,
@@ -79,15 +100,15 @@ Roslyn can be configured with the following language server settings:
         "csharp|code_style.formatting.indentation_and_spacing": {
           "tab_width": 4,
           "indent_size": 4,
-          "indent_style": "space" // or "tab"
+          "indent_style": "space"
         },
         "csharp|code_style.formatting.new_line": {
-          "end_of_line": "...", // platform-specific default
+          "end_of_line": "...",
           "insert_final_newline": false
         },
         "csharp|background_analysis": {
-          "dotnet_analyzer_diagnostics_scope": "default", // or "none" "openFiles" "fullSolution"
-          "dotnet_compiler_diagnostics_scope": "openFiles" // or "fullSolution"
+          "dotnet_analyzer_diagnostics_scope": "default",
+          "dotnet_compiler_diagnostics_scope": "openFiles"
         },
         "csharp|code_lens": {
           "dotnet_enable_references_code_lens": false,
@@ -108,7 +129,7 @@ Roslyn can be configured with the following language server settings:
       },
       "binary": {
         "path": "/path/to/roslyn-language-server",
-        "arguments": ["--stdio", "--autoLoadProjects" /* add extra arguments */]
+        "arguments": ["--stdio", "--autoLoadProjects"]
       }
     }
   }
@@ -123,9 +144,7 @@ csharp-ls can be configured in a Zed settings file with:
     "csharp-ls": {
       "binary": {
         "path": "/path/to/csharp-ls",
-        "arguments": [
-          /* add extra arguments */
-        ]
+        "arguments": [/* add extra arguments */]
       },
       "settings": {
         // Default values are shown below.
@@ -154,9 +173,45 @@ OmniSharp can be configured in a Zed settings file with:
     "omnisharp": {
       "binary": {
         "path": "/path/to/OmniSharp",
-        "arguments": ["-lsp" /* add extra arguments */]
+        "arguments": ["-lsp"]
       }
     }
   }
 }
 ```
+
+## Tasks
+
+C# files provide a built-in `dotnet run` task. `.csproj` and `.slnx` files
+provide `Restore Current Project` / `Build Current Project` and
+`Restore/Build Current Solution` tasks (`dotnet restore` and `dotnet build`).
+
+## Debugging {#debugging}
+
+The `netcoredbg` debug adapter is built in and is the default adapter for
+C# projects. It requires the .NET SDK on your `PATH`.
+
+Use a `dotnet run` task as the debug target; the `dotnet` locator builds the
+project with `dotnet build` and locates the produced assembly. To debug a
+specific project, pass `--project`:
+
+```json [settings]
+{
+  "debugger": {
+    "adapters": {
+      "netcoredbg": {
+        "binary": {
+          "path": "/path/to/netcoredbg"
+        }
+      }
+    }
+  }
+}
+```
+
+For attaching to a process, configure the debug configuration with
+`"request": "attach"` and a `"processId"`.
+
+## See Also
+
+- [C# extension on GitHub](https://github.com/zed-extensions/csharp)

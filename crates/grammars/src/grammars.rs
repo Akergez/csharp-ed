@@ -20,6 +20,7 @@ util::fs_embed! {
 pub fn native_grammars() -> Vec<(&'static str, tree_sitter::Language)> {
     vec![
         ("bash", tree_sitter_bash::LANGUAGE.into()),
+        ("c_sharp", tree_sitter_c_sharp::LANGUAGE.into()),
         ("c", tree_sitter_c::LANGUAGE.into()),
         ("cpp", tree_sitter_cpp::LANGUAGE.into()),
         ("css", tree_sitter_css::LANGUAGE.into()),
@@ -41,6 +42,7 @@ pub fn native_grammars() -> Vec<(&'static str, tree_sitter::Language)> {
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         ),
         ("yaml", tree_sitter_yaml::LANGUAGE.into()),
+        ("xml", tree_sitter_xml::LANGUAGE_XML.into()),
         ("gitcommit", tree_sitter_gitcommit::LANGUAGE.into()),
     ]
 }

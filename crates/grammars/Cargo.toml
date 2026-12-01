@@ -20,6 +20,7 @@ util.workspace = true
 
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-c-sharp = { workspace = true, optional = true }
 tree-sitter-c = { workspace = true, optional = true }
 tree-sitter-cpp = { workspace = true, optional = true }
 tree-sitter-css = { workspace = true, optional = true }
@@ -36,11 +37,13 @@ tree-sitter-regex = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
 tree-sitter-yaml = { workspace = true, optional = true }
+tree-sitter-xml = { workspace = true, optional = true }
 
 [features]
 load-grammars = [
     "tree-sitter",
     "tree-sitter-bash",
+    "tree-sitter-c-sharp",
     "tree-sitter-c",
     "tree-sitter-cpp",
     "tree-sitter-css",
@@ -57,5 +60,6 @@ load-grammars = [
     "tree-sitter-rust",
     "tree-sitter-typescript",
     "tree-sitter-yaml",
+    "tree-sitter-xml",
 ]
 test-support = ["load-grammars", "tree-sitter/wasm"]

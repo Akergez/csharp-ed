@@ -2,6 +2,7 @@ mod codelldb;
 mod gdb;
 mod go;
 mod javascript;
+mod netcoredbg;
 mod python;
 
 #[cfg(test)]
@@ -28,11 +29,12 @@ use task::{DebugScenario, ZedDebugConfig};
 
 pub fn init(cx: &mut App) {
     cx.update_default_global(|registry: &mut DapRegistry, _cx| {
-        registry.add_adapter(Arc::from(CodeLldbDebugAdapter::default()));
-        registry.add_adapter(Arc::from(PythonDebugAdapter::default()));
-        registry.add_adapter(Arc::from(JsDebugAdapter::default()));
-        registry.add_adapter(Arc::from(GoDebugAdapter::default()));
-        registry.add_adapter(Arc::from(GdbDebugAdapter));
+        registry.add_builtin_adapter(Arc::from(CodeLldbDebugAdapter::default()));
+        registry.add_builtin_adapter(Arc::from(PythonDebugAdapter::default()));
+        registry.add_builtin_adapter(Arc::from(JsDebugAdapter::default()));
+        registry.add_builtin_adapter(Arc::from(GoDebugAdapter::default()));
+        registry.add_builtin_adapter(Arc::from(GdbDebugAdapter));
+        registry.add_builtin_adapter(Arc::from(netcoredbg::NetcoredbgAdapter::default()));
 
         #[cfg(any(test, feature = "test-support"))]
         {

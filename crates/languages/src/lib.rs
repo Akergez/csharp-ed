@@ -19,6 +19,7 @@ use crate::{
 mod bash;
 mod c;
 mod cpp;
+mod csharp;
 mod css;
 mod eslint;
 mod go;
@@ -66,6 +67,14 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
     ));
     let vtsls_adapter = Arc::new(vtsls::VtslsLspAdapter::new(node.clone(), fs.clone()));
     let yaml_lsp_adapter = Arc::new(yaml::YamlLspAdapter::new(node));
+    let csharp_roslyn_adapter = Arc::new(csharp::RoslynLspAdapter);
+    let csharp_csharp_ls_adapter = Arc::new(csharp::CsharpLsLspAdapter);
+    let csharp_omnisharp_adapter = Arc::new(csharp::OmnisharpLspAdapter);
+    let csharp_context =
+        Arc::new(csharp::csharp_task_context()) as Arc<dyn language::ContextProvider>;
+    let csproj_context =
+        Arc::new(csharp::csproj_task_context()) as Arc<dyn language::ContextProvider>;
+    let slnx_context = Arc::new(csharp::slnx_task_context()) as Arc<dyn language::ContextProvider>;
 
     let built_in_languages = [
         LanguageInfo {
@@ -83,6 +92,34 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
             name: "cpp",
             adapters: vec![c_lsp_adapter],
             semantic_token_rules: Some(cpp::semantic_token_rules()),
+            ..Default::default()
+        },
+        LanguageInfo {
+            name: "csharp",
+            adapters: vec![
+                csharp_roslyn_adapter,
+                csharp_csharp_ls_adapter,
+                csharp_omnisharp_adapter,
+            ],
+            context: Some(csharp_context),
+            semantic_token_rules: Some(csharp::semantic_token_rules()),
+            ..Default::default()
+        },
+        LanguageInfo {
+            name: "csproj",
+            adapters: vec![],
+            context: Some(csproj_context),
+            ..Default::default()
+        },
+        LanguageInfo {
+            name: "msbuild",
+            adapters: vec![],
+            ..Default::default()
+        },
+        LanguageInfo {
+            name: "slnx",
+            adapters: vec![],
+            context: Some(slnx_context),
             ..Default::default()
         },
         LanguageInfo {
