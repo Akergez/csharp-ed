@@ -506,6 +506,11 @@ pub enum DiffTreeType {
     MergeBaseWithWorktree {
         base: SharedString,
     },
+    /// Compares a commit directly with the working tree, without rewriting
+    /// either endpoint through a merge base.
+    WithWorktree {
+        base: SharedString,
+    },
     Since {
         base: SharedString,
         head: SharedString,

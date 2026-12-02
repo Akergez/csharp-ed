@@ -2761,6 +2761,43 @@ impl FakeFs {
         .unwrap()
     }
 
+    pub fn set_commit_content_for_repo(
+        &self,
+        dot_git: &Path,
+        commit_sha: &str,
+        contents_by_path: &[(&str, String)],
+    ) -> Vec<git::Oid> {
+        self.with_git_state(dot_git, true, |state| {
+            use git::Oid;
+
+            let mut assigned = Vec::with_capacity(contents_by_path.len());
+            let mut contents = collections::HashMap::default();
+            for (index, (path, content)) in contents_by_path.iter().enumerate() {
+                let mut bytes = [0u8; 20];
+                bytes[..4].copy_from_slice(&((index as u32) + 1).to_be_bytes());
+                for (offset, byte) in commit_sha.bytes().enumerate() {
+                    bytes[4 + offset % 15] ^= byte.wrapping_add(offset as u8);
+                }
+                let oid = Oid::from_bytes(&bytes).unwrap();
+                contents.insert(repo_path(path), oid);
+                state.oids.insert(oid, content.as_bytes().to_vec());
+                assigned.push(oid);
+            }
+            state
+                .commit_contents
+                .insert(commit_sha.to_string(), contents);
+            assigned
+        })
+        .unwrap()
+    }
+
+    pub fn simulate_diff_tree_error_for_repo(&self, dot_git: &Path, error: Option<String>) {
+        self.with_git_state(dot_git, true, |state| {
+            state.simulated_diff_tree_error = error;
+        })
+        .unwrap();
+    }
+
     pub fn install_blob_read_gate_for_repo(&self, dot_git: &Path) -> FakeBlobReadGate {
         let gate = FakeBlobReadGate::default();
         self.with_git_state(dot_git, false, |state| {

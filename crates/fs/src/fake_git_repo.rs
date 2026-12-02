@@ -64,6 +64,8 @@ pub struct FakeGitRepositoryState {
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
     // everything in commit contents is in oids
     pub merge_base_contents: HashMap<RepoPath, Oid>,
+    /// Contents of named commits, keyed by full SHA.
+    pub commit_contents: HashMap<String, HashMap<RepoPath, Oid>>,
     pub oids: HashMap<Oid, Vec<u8>>,
     pub blames: HashMap<RepoPath, Blame>,
     pub blames_at_revision: HashMap<(RepoPath, Oid), Blame>,
@@ -85,6 +87,8 @@ pub struct FakeGitRepositoryState {
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
+    /// When set, `diff_tree` fails with this message.
+    pub simulated_diff_tree_error: Option<String>,
     pub stash_entries: GitStash,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
@@ -113,10 +117,12 @@ impl FakeGitRepositoryState {
             worktrees_requiring_force_delete: Default::default(),
             refs: HashMap::from_iter([("HEAD".into(), "abc".into())]),
             merge_base_contents: Default::default(),
+            commit_contents: Default::default(),
             oids: Default::default(),
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
             commit_data: Default::default(),
+            simulated_diff_tree_error: None,
             commit_history: Vec::new(),
             stash_entries: Default::default(),
             fetches: Arc::default(),
@@ -334,33 +340,48 @@ impl GitRepository for FakeGitRepository {
     }
 
     fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>> {
-        let worktree_contents =
-            matches!(request, DiffTreeType::MergeBaseWithWorktree { .. }).then(|| {
-                let workdir_path = self.dot_git_path.parent().unwrap();
-                self.fs
-                    .files()
-                    .iter()
-                    .filter_map(|path| {
-                        let path_in_repo = path.strip_prefix(workdir_path).ok()?;
-                        let path_in_repo = RelPath::new(path_in_repo, PathStyle::local()).ok()?;
-                        let content = self.fs.read_file_sync(path).ok()?;
-                        Some((RepoPath::from_rel_path(&path_in_repo), content))
-                    })
-                    .collect::<HashMap<_, _>>()
-            });
+        let direct_commit = match &request {
+            DiffTreeType::WithWorktree { base } => Some(base.to_string()),
+            DiffTreeType::MergeBase { .. }
+            | DiffTreeType::MergeBaseWithWorktree { .. }
+            | DiffTreeType::Since { .. } => None,
+        };
+        let worktree_contents = matches!(
+            request,
+            DiffTreeType::MergeBaseWithWorktree { .. } | DiffTreeType::WithWorktree { .. }
+        )
+        .then(|| {
+            let workdir_path = self.dot_git_path.parent().unwrap();
+            self.fs
+                .files()
+                .iter()
+                .filter_map(|path| {
+                    let path_in_repo = path.strip_prefix(workdir_path).ok()?;
+                    let path_in_repo = RelPath::new(path_in_repo, PathStyle::local()).ok()?;
+                    let content = self.fs.read_file_sync(path).ok()?;
+                    Some((RepoPath::from_rel_path(&path_in_repo), content))
+                })
+                .collect::<HashMap<_, _>>()
+        });
         self.with_state_async(false, move |state| {
+            if let Some(error) = &state.simulated_diff_tree_error {
+                bail!("{error}");
+            }
             let contents = worktree_contents.as_ref().unwrap_or(&state.head_contents);
-            let tracked_paths = state
-                .merge_base_contents
+            let commit_contents = direct_commit
+                .as_ref()
+                .and_then(|sha| state.commit_contents.get(sha))
+                .unwrap_or(&state.merge_base_contents);
+            let tracked_paths = commit_contents
                 .keys()
                 .chain(state.head_contents.keys())
                 .chain(state.index_contents.keys())
                 .collect::<HashSet<_>>();
             let mut entries = HashMap::default();
             for path in tracked_paths {
-                let status = match (state.merge_base_contents.get(path), contents.get(path)) {
+                let status = match (commit_contents.get(path), contents.get(path)) {
                     (Some(oid), Some(content)) => {
-                        if state.oids.get(oid).context("merge-base blob is missing")? == content {
+                        if state.oids.get(oid).context("commit blob is missing")? == content {
                             continue;
                         }
                         TreeDiffStatus::Modified { old: *oid }

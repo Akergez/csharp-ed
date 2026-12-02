@@ -8,7 +8,6 @@ use editor::{
     hover_markdown_style, multibuffer_context_lines,
     scroll::ScrollAnchor,
 };
-use futures_lite::future::yield_now;
 use git::repository::{CommitDetails, RepoPath};
 use git::status::{FileStatus, StatusCode, TrackedStatus};
 use git::{
@@ -47,6 +46,7 @@ use workspace::{
     searchable::SearchableItemHandle,
 };
 
+use crate::changed_files::{ChangedFileEntry, ChangedFiles};
 use crate::commit_tooltip::CommitAvatar;
 use crate::git_panel::GitPanel;
 
@@ -88,9 +88,26 @@ pub struct CommitView {
     workspace: WeakEntity<Workspace>,
     remote: Option<GitRemote>,
     is_shallow_boundary: bool,
-    file_filter: Option<RepoPath>,
-    reveal_file: Option<RepoPath>,
-    _load_diff_task: Task<Result<()>>,
+    files: Vec<CommitFile>,
+    changed_files: Entity<ChangedFiles>,
+    selected_path: Option<RepoPath>,
+    selected_excerpt_key: Option<PathKey>,
+    selected_file_state: SelectedFileState,
+    collapse_selected_file: bool,
+    selection_generation: u64,
+    _load_diff_task: Task<()>,
+}
+
+#[derive(Clone, Debug, Default)]
+enum SelectedFileState {
+    #[default]
+    NoChanges,
+    Loading,
+    Ready,
+    Binary,
+    Deleted,
+    Empty,
+    Error(SharedString),
 }
 
 pub(crate) struct GitBlob {
@@ -99,6 +116,18 @@ pub(crate) struct GitBlob {
     pub(crate) is_deleted: bool,
     pub(crate) is_binary: bool,
     pub(crate) display_name: String,
+}
+
+struct PreparedCommitFile {
+    path_key: PathKey,
+    buffer: Entity<Buffer>,
+    buffer_diff: Entity<BufferDiff>,
+    excerpt_ranges: Vec<std::ops::Range<language::Point>>,
+    buffer_id: BufferId,
+    file_status: FileStatus,
+    is_binary: bool,
+    is_deleted: bool,
+    is_empty: bool,
 }
 
 pub(crate) fn worktree_id_for_repo_path(
@@ -187,15 +216,12 @@ pub struct CommitViewOptions {
     /// The zero-based stash index when displaying a stash instead of a regular
     /// commit.
     pub stash: Option<usize>,
-    /// Restricts the displayed diff to this repository-relative file path.
-    /// When absent, all files in the commit are displayed.
-    pub file_filter: Option<RepoPath>,
-    /// Loads this repository-relative file first, places the cursor at its
-    /// first excerpt, and reveals its header at the top of the viewport.
-    /// Other files remain visible in their normal order, subject to
-    /// `file_filter`.
-    /// If the file is absent from the displayed diff, normal loading is
-    /// unchanged.
+    /// Selects this repository-relative file in the changed-file navigator.
+    /// When absent, the first file in navigator order is selected.
+    pub selected_file: Option<RepoPath>,
+    /// Loads this repository-relative file first and places the cursor at its
+    /// first excerpt. Retained as an entry point, but it now selects the file
+    /// in the navigator instead of filtering out the others.
     pub reveal_file: Option<RepoPath>,
 }
 
@@ -242,13 +268,8 @@ impl CommitView {
                 let commit_diff = commit_diff?;
                 let commit_details = commit_details?;
                 let (commit_diff, commit_details) = futures::join!(commit_diff, commit_details);
-                let mut commit_diff = commit_diff.log_err()?;
+                let commit_diff = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
-
-                // Filter to specific file if requested
-                if let Some(ref filter_path) = options.file_filter {
-                    commit_diff.files.retain(|f| &f.path == filter_path);
-                }
 
                 let repo = repo.upgrade()?;
 
@@ -314,11 +335,41 @@ impl CommitView {
     ) -> Self {
         let CommitViewOptions {
             stash,
-            file_filter,
+            selected_file,
             reveal_file,
         } = options;
+        let reveal_initial = reveal_file.is_some();
+        let requested_file = selected_file.is_some() || reveal_file.is_some();
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
+        let mut files = commit_diff.files;
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let requested_path = selected_file
+            .or(reveal_file)
+            .filter(|path| files.iter().any(|file| &file.path == path));
+
+        let changed_files = {
+            let commit_view = cx.weak_entity();
+            cx.new(|_| {
+                ChangedFiles::new(move |path, window, cx| {
+                    commit_view
+                        .update(cx, |commit_view, cx| {
+                            commit_view.select_file(path.clone(), false, window, cx)
+                        })
+                        .ok();
+                })
+            })
+        };
+        changed_files.update(cx, |changed_files, _| {
+            changed_files.set_entries(
+                files
+                    .iter()
+                    .map(ChangedFileEntry::from_commit_file)
+                    .collect(),
+            );
+        });
+        let initial_path = requested_path.or_else(|| changed_files.read(cx).first_path());
+
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
             multibuffer.set_all_diff_hunks_expanded(cx);
@@ -353,86 +404,6 @@ impl CommitView {
 
             editor
         });
-        let commit_sha = Arc::<str>::from(commit.sha.as_ref());
-
-        let repository_clone = repository.clone();
-        let project_clone = project.clone();
-        let reveal_file_clone = reveal_file.clone();
-        let mut files = commit_diff.files;
-        let commit_view_settings = EditorSettings::get_global(cx).commit_view;
-        // A view filtered to a single file is opened to look at that file, so keep it expanded.
-        let collapse_files = !commit_view_settings.expand_files && file_filter.is_none();
-
-        let load_diff_task = cx.spawn_in(window, async move |this, cx| {
-            let mut file_statuses: HashMap<language::BufferId, FileStatus> = HashMap::default();
-
-            // In case there's a file we should scroll to, i.e.,
-            // `CommitViewOptions::reveal_file` is set, we'll append that file
-            // first and immediately set the scroll anchor to its buffer
-            // header.
-            let target_file = reveal_file_clone
-                .as_ref()
-                .and_then(|target_path| files.iter().position(|file| &file.path == target_path))
-                .map(|index| files.remove(index));
-
-            if let Some(file) = target_file {
-                let is_binary = file.is_binary;
-                let (buffer_id, file_status) = Self::append_commit_file(
-                    &this,
-                    file,
-                    &repository_clone,
-                    &project_clone,
-                    &commit_sha,
-                    &language_registry,
-                    // We'll only want to collapse the target file if it is a
-                    // binary file, otherwise we'll always want it expanded,
-                    // regardless of the `CommitView` settings.
-                    is_binary,
-                    cx,
-                )
-                .await?;
-
-                file_statuses.insert(buffer_id, file_status);
-
-                // Establish the scroll anchor before inserting files that may
-                // end up being sorted before it.
-                this.update_in(cx, |this, window, cx| {
-                    this.reveal_first_file(buffer_id, window, cx);
-                })?;
-            }
-
-            for file in files {
-                let is_binary = file.is_binary;
-                let (buffer_id, file_status) = Self::append_commit_file(
-                    &this,
-                    file,
-                    &repository_clone,
-                    &project_clone,
-                    &commit_sha,
-                    &language_registry,
-                    is_binary || collapse_files,
-                    cx,
-                )
-                .await?;
-
-                file_statuses.insert(buffer_id, file_status);
-            }
-
-            this.update_in(cx, |this, _window, cx| {
-                let commit_view = cx.weak_entity();
-
-                this.editor.update(cx, |editor, cx| {
-                    editor.rhs_editor().update(cx, |editor, _cx| {
-                        editor.register_addon(CommitDiffAddon {
-                            file_statuses,
-                            commit_view,
-                        });
-                    });
-                });
-            })?;
-
-            anyhow::Ok(())
-        });
 
         let snapshot = repository.read(cx).snapshot();
         let remote_url = snapshot
@@ -449,7 +420,8 @@ impl CommitView {
             })
         });
 
-        Self {
+        let commit_view_settings = EditorSettings::get_global(cx).commit_view;
+        let mut this = Self {
             commit,
             editor,
             message,
@@ -462,22 +434,112 @@ impl CommitView {
             workspace: workspace.downgrade(),
             remote,
             is_shallow_boundary,
-            file_filter,
-            reveal_file,
-            _load_diff_task: load_diff_task,
+            files,
+            changed_files,
+            selected_path: None,
+            selected_excerpt_key: None,
+            selected_file_state: SelectedFileState::NoChanges,
+            collapse_selected_file: !commit_view_settings.expand_files && !requested_file,
+            selection_generation: 0,
+            _load_diff_task: Task::ready(()),
+        };
+        if let Some(path) = initial_path {
+            this.select_file(path, reveal_initial, window, cx);
         }
+        this
     }
 
-    async fn append_commit_file(
-        commit_view: &WeakEntity<Self>,
+    fn select_file(
+        &mut self,
+        path: RepoPath,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_path.as_ref() == Some(&path)
+            && !matches!(
+                self.selected_file_state,
+                SelectedFileState::NoChanges | SelectedFileState::Error(_)
+            )
+        {
+            return;
+        }
+
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        let generation = self.selection_generation;
+        self.selected_path = Some(path.clone());
+        self.changed_files.update(cx, |changed_files, cx| {
+            changed_files.set_selected_path(Some(path.clone()), cx);
+        });
+        self.clear_selected_file(cx);
+
+        let Some(file) = self.files.iter().find(|file| file.path == path).cloned() else {
+            cx.notify();
+            return;
+        };
+
+        self.selected_file_state = SelectedFileState::Loading;
+        cx.notify();
+
+        let commit_sha = Arc::<str>::from(self.commit.sha.as_ref());
+        let repository = self.repository.clone();
+        let project = self.project.clone();
+        let language_registry = self.project.read(cx).languages().clone();
+        let fold = self.collapse_selected_file;
+        self._load_diff_task = cx.spawn_in(window, async move |this, cx| {
+            let prepared = Self::prepare_commit_file(
+                file,
+                &repository,
+                &project,
+                &commit_sha,
+                &language_registry,
+                cx,
+            )
+            .await;
+
+            this.update_in(cx, |this, window, cx| {
+                if this.selection_generation != generation
+                    || this.selected_path.as_ref() != Some(&path)
+                {
+                    return;
+                }
+                match prepared {
+                    Ok(prepared) => {
+                        this.apply_prepared_file(prepared, reveal, fold, window, cx);
+                    }
+                    Err(error) => {
+                        this.selected_file_state =
+                            SelectedFileState::Error(format!("{error:#}").into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        });
+    }
+
+    fn clear_selected_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path_key) = self.selected_excerpt_key.take() {
+            self.editor.update(cx, |editor, cx| {
+                editor.remove_excerpts_for_path(path_key, cx);
+            });
+        }
+        self.editor.update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, _cx| {
+                editor.unregister_addon::<CommitDiffAddon>();
+            });
+        });
+        self.selected_file_state = SelectedFileState::NoChanges;
+    }
+
+    async fn prepare_commit_file(
         file: CommitFile,
         repository: &Entity<Repository>,
         project: &Entity<Project>,
         commit_sha: &str,
         language_registry: &Arc<LanguageRegistry>,
-        fold: bool,
         cx: &mut AsyncWindowContext,
-    ) -> Result<(BufferId, FileStatus)> {
+    ) -> Result<PreparedCommitFile> {
         let is_created = file.old_text.is_none();
         let is_deleted = file.new_text.is_none();
         let is_binary = file.is_binary;
@@ -498,14 +560,14 @@ impl CommitView {
 
         let short_sha = commit_sha
             .get(0..git::SHORT_SHA_LENGTH)
-            .unwrap_or(&commit_sha);
+            .unwrap_or(commit_sha);
         let file_name = file
             .path
             .file_name()
             .map(|name| name.to_string())
             .unwrap_or_else(|| file.path.display(PathStyle::local()).to_string());
         let display_name = format!("{short_sha} - {file_name}");
-        let file = Arc::new(GitBlob {
+        let blob = Arc::new(GitBlob {
             path: file.path.clone(),
             is_deleted,
             is_binary,
@@ -513,7 +575,9 @@ impl CommitView {
             display_name,
         }) as Arc<dyn language::File>;
 
-        let buffer = build_buffer(new_text, file, language_registry, cx).await?;
+        let old_text_is_empty = old_text.as_deref().is_none_or(str::is_empty);
+        let is_empty = new_text.is_empty() && old_text_is_empty && !is_binary && !is_deleted;
+        let buffer = build_buffer(new_text, blob, language_registry, cx).await?;
         let buffer_id = cx.update(|_window, cx| buffer.read(cx).remote_id())?;
 
         let status_code = match (is_created, is_deleted) {
@@ -543,9 +607,9 @@ impl CommitView {
             build_buffer_diff(old_text, &buffer, language_registry, cx).await?
         };
 
-        let (excerpt_ranges, path) = cx.update(|_window, cx| {
+        let (excerpt_ranges, path_key) = cx.update(|_window, cx| {
             let snapshot = buffer.read(cx).snapshot();
-            let path = PathKey::with_sort_prefix(
+            let path_key = PathKey::with_sort_prefix(
                 FILE_NAMESPACE_SORT_PREFIX,
                 snapshot.file().unwrap().path().clone(),
             );
@@ -557,7 +621,7 @@ impl CommitView {
                 let mut hunks = diff_snapshot.hunks(&snapshot).peekable();
 
                 if hunks.peek().is_none() {
-                    vec![language::Point::zero()..snapshot.max_point()]
+                    Vec::new()
                 } else {
                     hunks
                         .map(|hunk| hunk.buffer_range.to_point(&snapshot))
@@ -565,46 +629,102 @@ impl CommitView {
                 }
             };
 
-            (ranges, path)
+            (ranges, path_key)
         })?;
 
-        // Batch the insertion of excerpts and yield between batches, to avoid
-        // blocking the main thread when a single file has many hunks.
-        const EXCERPT_BATCH_SIZE: usize = 10;
+        Ok(PreparedCommitFile {
+            path_key,
+            buffer,
+            buffer_diff,
+            excerpt_ranges,
+            buffer_id,
+            file_status,
+            is_binary,
+            is_deleted,
+            is_empty,
+        })
+    }
+
+    fn apply_prepared_file(
+        &mut self,
+        prepared: PreparedCommitFile,
+        reveal: bool,
+        fold: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PreparedCommitFile {
+            path_key,
+            buffer,
+            buffer_diff,
+            excerpt_ranges,
+            buffer_id,
+            file_status,
+            is_binary,
+            is_deleted,
+            is_empty,
+        } = prepared;
+
+        if let Some(previous_key) = self.selected_excerpt_key.take() {
+            self.editor.update(cx, |editor, cx| {
+                editor.remove_excerpts_for_path(previous_key, cx);
+            });
+        }
+
         let total = excerpt_ranges.len();
+        const EXCERPT_BATCH_SIZE: usize = 10;
         let mut batch_end = 0;
         while batch_end < total {
             let is_first_batch = batch_end == 0;
             batch_end = (batch_end + EXCERPT_BATCH_SIZE).min(total);
             let ranges = excerpt_ranges[..batch_end].to_vec();
-            commit_view.update_in(cx, |commit_view, window, cx| {
-                commit_view.editor.update(cx, |editor, cx| {
-                    editor.update_excerpts_for_path(
-                        path.clone(),
-                        buffer.clone(),
-                        ranges,
-                        multibuffer_context_lines(cx),
-                        buffer_diff.clone(),
-                        cx,
-                    );
+            self.editor.update(cx, |editor, cx| {
+                editor.update_excerpts_for_path(
+                    path_key.clone(),
+                    buffer.clone(),
+                    ranges,
+                    multibuffer_context_lines(cx),
+                    buffer_diff.clone(),
+                    cx,
+                );
 
-                    if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
-                        editor.split(window, cx);
-                    }
+                if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
+                    editor.split(window, cx);
+                }
 
-                    if is_first_batch && fold {
-                        editor.rhs_editor().update(cx, |editor, cx| {
-                            editor.fold_buffer(buffer_id, cx);
-                        });
-                    }
-                });
-            })?;
-            if batch_end < total {
-                yield_now().await;
-            }
+                if is_first_batch && (is_binary || fold) {
+                    editor.rhs_editor().update(cx, |editor, cx| {
+                        editor.fold_buffer(buffer_id, cx);
+                    });
+                }
+            });
         }
 
-        Ok((buffer_id, file_status))
+        let commit_view = cx.weak_entity();
+        self.editor.update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, _cx| {
+                editor.register_addon(CommitDiffAddon {
+                    file_statuses: HashMap::from_iter([(buffer_id, file_status)]),
+                    commit_view,
+                });
+            });
+        });
+
+        self.selected_excerpt_key = Some(path_key);
+        self.selected_file_state = if is_binary {
+            SelectedFileState::Binary
+        } else if is_deleted {
+            SelectedFileState::Deleted
+        } else if is_empty || excerpt_ranges.is_empty() {
+            SelectedFileState::Empty
+        } else {
+            SelectedFileState::Ready
+        };
+
+        if reveal {
+            self.reveal_first_file(buffer_id, window, cx);
+        }
+        cx.notify();
     }
 
     /// Positions the file's header at the top of the viewport and places the cursor
@@ -672,8 +792,8 @@ impl CommitView {
         let repository = self.repository.clone();
         let workspace = self.workspace.clone();
         let stash = self.stash;
-        let file_filter = self.file_filter.clone();
-        let reveal_file = self.reveal_file.clone();
+        let selected_file = self.selected_path.clone();
+        let reveal_file = None;
         let unshallow_state = self.repository.read(cx).unshallow_state();
         let can_fetch = !self.project.read(cx).is_via_collab()
             && unshallow_state != UnshallowState::Unshallowed;
@@ -700,7 +820,7 @@ impl CommitView {
                         let commit_sha = commit_sha.clone();
                         let repository = repository.clone();
                         let workspace = workspace.clone();
-                        let file_filter = file_filter.clone();
+                        let selected_file = selected_file.clone();
                         let reveal_file = reveal_file.clone();
                         this.child(
                             Button::new(
@@ -726,7 +846,7 @@ impl CommitView {
                                     let commit_sha = commit_sha.clone();
                                     let repository = repository.downgrade();
                                     let workspace = workspace.clone();
-                                    let file_filter = file_filter.clone();
+                                    let selected_file = selected_file.clone();
                                     let reveal_file = reveal_file.clone();
                                     window
                                         .spawn(cx, async move |cx| {
@@ -738,7 +858,7 @@ impl CommitView {
                                                     workspace,
                                                     CommitViewOptions {
                                                         stash,
-                                                        file_filter,
+                                                        selected_file,
                                                         reveal_file,
                                                     },
                                                     false,
@@ -754,14 +874,14 @@ impl CommitView {
                     .child(
                         Button::new(
                             "load-shallow-snapshot",
-                            if file_filter.is_some() {
+                            if selected_file.is_some() {
                                 "Load File Snapshot"
                             } else {
                                 "Load Full Snapshot"
                             },
                         )
                             .style(ButtonStyle::Outlined)
-                            .tooltip(Tooltip::text(if file_filter.is_some() {
+                            .tooltip(Tooltip::text(if selected_file.is_some() {
                                 "Show this file's full contents at this commit as added."
                             } else {
                                 "Show every file at this commit as added. This can be slow in large repositories."
@@ -773,7 +893,7 @@ impl CommitView {
                                     workspace.clone(),
                                     CommitViewOptions {
                                         stash,
-                                        file_filter: file_filter.clone(),
+                                        selected_file: selected_file.clone(),
                                         reveal_file: reveal_file.clone(),
                                     },
                                     true,
@@ -1455,82 +1575,98 @@ impl Item for CommitView {
     where
         Self: Sized,
     {
-        let file_statuses = self
-            .editor
-            .read(cx)
-            .rhs_editor()
-            .read(cx)
-            .addon::<CommitDiffAddon>()
-            .map(|addon| addon.file_statuses.clone())
-            .unwrap_or_default();
         let Some(workspace_entity) = self.workspace.upgrade() else {
             return Task::ready(None);
         };
+        let commit = self.commit.clone();
+        let commit_diff = CommitDiff {
+            files: self.files.clone(),
+            is_shallow_boundary: self.is_shallow_boundary,
+        };
+        let repository = self.repository.clone();
         let project = self.project.clone();
-        let diff_view_style = self.editor.read(cx).diff_view_style();
-        let multibuffer = self.multibuffer.clone();
+        let selected_file = self.selected_path.clone();
+        let stash = self.stash;
         Task::ready(Some(cx.new(|cx| {
-            let commit_view = cx.weak_entity();
-            let editor = cx.new({
-                let file_statuses = file_statuses.clone();
-                let project = project.clone();
-                let workspace_entity = workspace_entity.clone();
-                let multibuffer = multibuffer.clone();
-                move |cx| {
-                    let editor = SplittableEditor::new(
-                        diff_view_style,
-                        multibuffer.clone(),
-                        project.clone(),
-                        workspace_entity.clone(),
-                        window,
-                        cx,
-                    );
-                    editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
-                    editor.rhs_editor().update(cx, |editor, cx| {
-                        editor.set_show_bookmarks(false, cx);
-                        editor.set_show_breakpoints(false, cx);
-                        editor.set_show_diff_review_button(true, cx);
-                        editor.register_addon(CommitDiffAddon {
-                            file_statuses,
-                            commit_view,
-                        });
-                    });
-                    editor
-                }
-            });
-            let language_registry = project.read(cx).languages().clone();
-            let message = cx.new(|cx| {
-                Markdown::new(
-                    self.commit.message.clone(),
-                    Some(language_registry),
-                    None,
-                    cx,
-                )
-            });
-            Self {
-                editor,
-                message,
-                message_expanded: self.message_expanded,
-                message_scroll_handle: ScrollHandle::new(),
-                multibuffer: self.multibuffer.clone(),
-                commit: self.commit.clone(),
-                stash: self.stash,
-                repository: self.repository.clone(),
-                project: self.project.clone(),
-                workspace: self.workspace.clone(),
-                remote: self.remote.clone(),
-                is_shallow_boundary: self.is_shallow_boundary,
-                file_filter: self.file_filter.clone(),
-                reveal_file: self.reveal_file.clone(),
-                _load_diff_task: Task::ready(Ok(())),
-            }
+            Self::new(
+                commit,
+                commit_diff,
+                repository,
+                project,
+                workspace_entity,
+                CommitViewOptions {
+                    stash,
+                    selected_file,
+                    reveal_file: None,
+                },
+                window,
+                cx,
+            )
         })))
+    }
+}
+
+impl CommitView {
+    fn render_diff_state(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match &self.selected_file_state {
+            SelectedFileState::NoChanges => {
+                Self::render_centered_message(if self.files.is_empty() {
+                    "No changed files in this commit"
+                } else {
+                    "Select a changed file"
+                })
+            }
+            SelectedFileState::Loading => Self::render_centered_message("Loading diff…"),
+            SelectedFileState::Ready => self.editor.clone().into_any_element(),
+            SelectedFileState::Binary => Self::render_centered_message("Binary file not shown"),
+            SelectedFileState::Deleted => {
+                Self::render_centered_message("File deleted in this commit")
+            }
+            SelectedFileState::Empty => {
+                Self::render_centered_message("No changes to display for this file")
+            }
+            SelectedFileState::Error(message) => {
+                let message = message.clone();
+                let has_selection = self.selected_path.is_some();
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(Label::new(message).color(Color::Muted))
+                    .when(has_selection, |this| {
+                        this.child(Button::new("retry-selected-file", "Retry").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                if let Some(path) = this.selected_path.clone() {
+                                    this.select_file(path, false, window, cx);
+                                }
+                            }),
+                        ))
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_centered_message(message: impl Into<SharedString>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                Label::new(message.into())
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for CommitView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stash = self.stash.is_some();
+        let diff_area = self.render_diff_state(window, cx);
+        let navigator = crate::changed_files::render_changed_files(&self.changed_files, window, cx);
 
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
@@ -1538,12 +1674,26 @@ impl Render for CommitView {
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(self.render_header(window, cx))
-            .when(
-                !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
-                |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
-            )
             .when(self.is_shallow_boundary, |this| {
                 this.child(self.render_shallow_boundary_notice(cx))
+            })
+            .when(!self.is_shallow_boundary, |this| {
+                this.child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            v_flex()
+                                .w(px(280.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(cx.theme().colors().border_variant)
+                                .child(navigator),
+                        )
+                        .child(div().flex_1().min_w_0().h_full().child(diff_area)),
+                )
             })
     }
 }
@@ -1751,7 +1901,7 @@ mod tests {
                     project.clone(),
                     workspace_entity,
                     CommitViewOptions {
-                        file_filter,
+                        selected_file: file_filter,
                         ..Default::default()
                     },
                     window,
@@ -1793,6 +1943,102 @@ mod tests {
         });
     }
 
+    fn excerpt_file_paths(commit_view: &CommitView, cx: &App) -> Vec<String> {
+        commit_view
+            .multibuffer
+            .read(cx)
+            .all_buffers()
+            .iter()
+            .filter_map(|buffer| {
+                buffer
+                    .read(cx)
+                    .file()
+                    .map(|file| file.path().as_unix_str().to_string())
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn test_commit_view_navigator_keeps_all_files_and_replaces_selection(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let selected = RepoPath::new("b.txt").expect("valid repository path");
+        let (commit_view, cx) = open_test_commit_view(Some(selected.clone()), cx).await;
+
+        commit_view.read_with(cx, |commit_view, cx| {
+            assert_eq!(commit_view.changed_files.read(cx).entry_count(), 2);
+            assert_eq!(commit_view.selected_path.as_ref(), Some(&selected));
+            assert_eq!(excerpt_file_paths(commit_view, cx), ["b.txt"]);
+        });
+
+        commit_view.update_in(cx, |commit_view, window, cx| {
+            commit_view.select_file(
+                RepoPath::new("a.txt").expect("valid repository path"),
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        commit_view.read_with(cx, |commit_view, cx| {
+            assert_eq!(
+                commit_view
+                    .changed_files
+                    .read(cx)
+                    .selected_path()
+                    .map(|path| path.as_unix_str().to_string()),
+                Some("a.txt".to_string())
+            );
+            assert_eq!(excerpt_file_paths(commit_view, cx), ["a.txt"]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_view_rapid_selection_does_not_display_stale_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (commit_view, cx) = open_test_commit_view(None, cx).await;
+
+        commit_view.update_in(cx, |commit_view, window, cx| {
+            commit_view.select_file(
+                RepoPath::new("b.txt").expect("valid repository path"),
+                false,
+                window,
+                cx,
+            );
+            commit_view.select_file(
+                RepoPath::new("a.txt").expect("valid repository path"),
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        commit_view.read_with(cx, |commit_view, cx| {
+            assert_eq!(
+                commit_view.selected_path.as_ref(),
+                Some(&RepoPath::new("a.txt").expect("valid repository path"))
+            );
+            assert_eq!(excerpt_file_paths(commit_view, cx), ["a.txt"]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_view_selects_first_navigator_path_by_default(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (commit_view, cx) = open_test_commit_view(None, cx).await;
+
+        commit_view.read_with(cx, |commit_view, cx| {
+            assert_eq!(
+                commit_view.selected_path.as_ref(),
+                Some(&RepoPath::new("a.txt").expect("valid repository path"))
+            );
+            assert_eq!(excerpt_file_paths(commit_view, cx), ["a.txt"]);
+        });
+    }
+
     #[gpui::test]
     async fn test_commit_view_settings_expand_description_and_collapse_files(
         cx: &mut TestAppContext,
@@ -1815,7 +2061,7 @@ mod tests {
 
         commit_view.read_with(cx, |commit_view, cx| {
             assert!(commit_view.message_expanded);
-            assert_eq!(folded_files(commit_view, cx), 2);
+            assert_eq!(folded_files(commit_view, cx), 1);
         });
     }
 
@@ -2077,7 +2323,7 @@ mod tests {
                                 _ => None,
                             })
                             .collect::<Vec<_>>(),
-                        ["a.txt", "b.txt", "c.txt"]
+                        ["b.txt"]
                     );
 
                     let (display_row, anchor) = display_snapshot
@@ -2235,10 +2481,6 @@ mod tests {
                             _ => None,
                         })
                         .expect("b.bin should be folded");
-
-                    // Confirm that a.txt was inserted before the revealed file,
-                    // otherwise the scroll position would trivially match.
-                    assert!(display_row > DisplayRow(0));
 
                     // Assert that the editor's scroll is anchored to the folded
                     // buffer header for the revealed file.

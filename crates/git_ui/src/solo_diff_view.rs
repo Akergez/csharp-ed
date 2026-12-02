@@ -132,6 +132,11 @@ impl SoloDiffView {
         cx: &mut AsyncApp,
     ) -> Result<LoadedDiffBuffer> {
         let (display_buffer, diff) = match diff_base {
+            DiffBase::Commit { .. } => {
+                return Err(anyhow::anyhow!(
+                    "commit-local comparisons are shown in a branch diff"
+                ));
+            }
             DiffBase::Head | DiffBase::Merge { .. } => {
                 let diff = project
                     .update(cx, |project, cx| {
@@ -167,7 +172,9 @@ impl SoloDiffView {
 
     fn diff_hunk_renderer_for_diff_base(diff_base: &DiffBase) -> Arc<dyn DiffHunkRenderer> {
         match diff_base {
-            DiffBase::Head | DiffBase::Merge { .. } => Arc::new(DefaultDiffHunkRenderer),
+            DiffBase::Head | DiffBase::Merge { .. } | DiffBase::Commit { .. } => {
+                Arc::new(DefaultDiffHunkRenderer)
+            }
             DiffBase::Index => Arc::new(UnstagedDiffHunkRenderer),
             DiffBase::Staged => Arc::new(StagedDiffHunkRenderer),
         }
@@ -424,6 +431,7 @@ impl SoloDiffView {
                 DiffBase::Staged => {
                     unstage = true;
                 }
+                DiffBase::Commit { .. } => {}
                 DiffBase::Head | DiffBase::Merge { .. } => match hunk.status.secondary {
                     DiffHunkSecondaryStatus::HasSecondaryHunk
                     | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending => {
@@ -455,6 +463,7 @@ impl SoloDiffView {
 
                 (has_unstaged, has_unstaged || stage_status.has_staged())
             }
+            DiffBase::Commit { .. } => (false, false),
         };
 
         SoloDiffButtonStates {
@@ -542,7 +551,7 @@ impl Item for SoloDiffView {
             DiffBase::Index | DiffBase::Staged => {
                 format!("{file_name} ({})", diff_base_label(&self.diff_base)).into()
             }
-            DiffBase::Head | DiffBase::Merge { .. } => file_name.into(),
+            DiffBase::Head | DiffBase::Merge { .. } | DiffBase::Commit { .. } => file_name.into(),
         }
     }
 
@@ -1145,6 +1154,7 @@ mod tests {
 fn diff_base_label(diff_base: &DiffBase) -> &'static str {
     match diff_base {
         DiffBase::Head | DiffBase::Merge { .. } => "Uncommitted",
+        DiffBase::Commit { .. } => "Commit",
         DiffBase::Index => "Unstaged",
         DiffBase::Staged => "Staged",
     }
@@ -1170,7 +1180,7 @@ fn render_diff_base_picker(solo_diff: &Entity<SoloDiffView>, cx: &App) -> impl I
                     let has_changes = stage_status.is_some_and(|stage_status| match diff_base {
                         DiffBase::Index => stage_status.has_unstaged(),
                         DiffBase::Staged => stage_status.has_staged(),
-                        DiffBase::Head | DiffBase::Merge { .. } => true,
+                        DiffBase::Head | DiffBase::Merge { .. } | DiffBase::Commit { .. } => true,
                     });
                     let is_selected = diff_base == selected_diff_base;
                     let solo_diff = solo_diff.clone();

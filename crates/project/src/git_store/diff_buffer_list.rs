@@ -28,12 +28,24 @@ pub enum DiffBase {
     Head,
     Index,
     Staged,
-    Merge { base_ref: SharedString },
+    Merge {
+        base_ref: SharedString,
+    },
+    /// Compares a specific commit directly with the current working tree.
+    Commit {
+        commit_sha: SharedString,
+    },
 }
 
 impl DiffBase {
     pub fn is_merge_base(&self) -> bool {
         matches!(self, DiffBase::Merge { .. })
+    }
+
+    /// Whether this base lists files through a tree diff rather than only
+    /// repository status entries.
+    pub fn uses_tree_diff(&self) -> bool {
+        matches!(self, DiffBase::Merge { .. } | DiffBase::Commit { .. })
     }
 }
 
@@ -85,9 +97,10 @@ impl DiffBufferList {
             };
 
             if should_update {
-                // Merge-base lists refresh after the tree diff reloads; other
-                // bases have no tree diff, so notify consumers immediately.
-                if !this.diff_base.is_merge_base() {
+                // Merge-base and commit-local lists refresh after the tree diff
+                // reloads; other bases have no tree diff, so notify consumers
+                // immediately.
+                if !this.diff_base.uses_tree_diff() {
                     cx.emit(BranchDiffEvent::FileListChanged);
                 }
                 *this.update_needed.borrow_mut() = ();
@@ -187,6 +200,13 @@ impl DiffBufferList {
     }
 
     pub fn status_for_path(&self, path: &RepoPath, cx: &App) -> Option<FileStatus> {
+        if let DiffBase::Commit { .. } = self.diff_base {
+            return self
+                .statuses_by_path
+                .as_ref()
+                .and_then(|statuses| statuses.iter().find(|entry| &entry.repo_path == path))
+                .map(|entry| entry.status);
+        }
         let repo_status = self
             .repo
             .as_ref()
@@ -221,7 +241,18 @@ impl DiffBufferList {
                 self.committed_tree_diff
                     .as_ref()
                     .and_then(|diff| diff.entries.get(path))
-            })?;
+            });
+        let Some(status) = status else {
+            if matches!(self.diff_base, DiffBase::Commit { .. })
+                && self
+                    .statuses_by_path
+                    .as_ref()
+                    .is_some_and(|statuses| statuses.iter().any(|entry| &entry.repo_path == path))
+            {
+                return Some(None);
+            }
+            return None;
+        };
         Some(match status {
             TreeDiffStatus::Added => None,
             TreeDiffStatus::Modified { old } | TreeDiffStatus::Deleted { old } => Some(*old),
@@ -229,7 +260,7 @@ impl DiffBufferList {
     }
 
     fn spawn_reload_tree_diff(&mut self, cx: &mut Context<Self>) {
-        if !self.diff_base.is_merge_base() {
+        if !self.diff_base.uses_tree_diff() {
             return;
         }
 
@@ -261,10 +292,10 @@ impl DiffBufferList {
         self.tree_diff_error.as_ref()
     }
 
-    /// Whether a merge-base list is still waiting for its first tree diff, so
+    /// Whether a tree-backed list is still waiting for its first tree diff, so
     /// `load_buffers` can't list any files yet.
     pub fn is_awaiting_tree_diff(&self) -> bool {
-        self.diff_base.is_merge_base()
+        self.diff_base.uses_tree_diff()
             && self.repo.is_some()
             && self.tree_diff.is_none()
             && self.tree_diff_error.is_none()
@@ -277,41 +308,66 @@ impl DiffBufferList {
     }
 
     pub async fn reload_tree_diff(this: WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
-        let tasks = this.update(cx, |this, cx| {
-            let DiffBase::Merge { base_ref } = this.diff_base.clone() else {
-                return None;
-            };
+        let plan = this.update(cx, |this, cx| {
             let Some(repo) = this.repo.as_ref() else {
                 this.committed_tree_diff.take();
                 this.tree_diff.take();
                 this.statuses_by_path.take();
                 return None;
             };
-            Some(repo.update(cx, |repo, cx| {
-                (
-                    repo.diff_tree(
+            let diff_base = this.diff_base.clone();
+            let (committed_task, worktree_task) = repo.update(cx, |repo, cx| match &diff_base {
+                DiffBase::Merge { base_ref } => (
+                    Some(repo.diff_tree(
                         DiffTreeType::MergeBase {
                             base: base_ref.clone(),
                             head: "HEAD".into(),
                         },
                         cx,
-                    ),
-                    repo.diff_tree(DiffTreeType::MergeBaseWithWorktree { base: base_ref }, cx),
-                )
-            }))
+                    )),
+                    Some(repo.diff_tree(
+                        DiffTreeType::MergeBaseWithWorktree {
+                            base: base_ref.clone(),
+                        },
+                        cx,
+                    )),
+                ),
+                DiffBase::Commit { commit_sha } => (
+                    None,
+                    Some(repo.diff_tree(
+                        DiffTreeType::WithWorktree {
+                            base: commit_sha.clone(),
+                        },
+                        cx,
+                    )),
+                ),
+                DiffBase::Head | DiffBase::Index | DiffBase::Staged => (None, None),
+            });
+            Some((diff_base, committed_task, worktree_task))
         })?;
-        let Some((committed_task, worktree_task)) = tasks else {
+        let Some((diff_base, committed_task, worktree_task)) = plan else {
             return Ok(());
         };
 
-        let (committed_tree_diff, tree_diff) = futures::try_join!(committed_task, worktree_task)?;
-        let committed_tree_diff = committed_tree_diff?;
-        let tree_diff = tree_diff?;
+        let Some(worktree_task) = worktree_task else {
+            return Ok(());
+        };
+        let tree_diff = worktree_task.await??;
+        let committed_tree_diff = match committed_task {
+            Some(task) => Some(task.await??),
+            None => None,
+        };
         this.update(cx, |this, cx| {
-            let statuses_by_path = this.repo.as_ref().map(|repo| {
-                build_statuses(&repo.read(cx).snapshot, &committed_tree_diff, &tree_diff)
+            let statuses_by_path = this.repo.as_ref().and_then(|repo| match diff_base {
+                DiffBase::Merge { .. } => committed_tree_diff.as_ref().map(|committed| {
+                    build_statuses(&repo.read(cx).snapshot, committed, &tree_diff)
+                }),
+                DiffBase::Commit { .. } => {
+                    Some(build_commit_statuses(&repo.read(cx).snapshot, &tree_diff))
+                }
+                DiffBase::Head | DiffBase::Index | DiffBase::Staged => None,
             });
-            this.committed_tree_diff = Some(committed_tree_diff);
+            this.committed_tree_diff = committed_tree_diff;
             this.tree_diff = Some(tree_diff);
             this.statuses_by_path = statuses_by_path;
             this.tree_diff_error = None;
@@ -330,13 +386,16 @@ impl DiffBufferList {
         let Some(repo) = self.repo.clone() else {
             return output;
         };
-        if self.diff_base.is_merge_base() && self.tree_diff.is_none() {
+        if self.diff_base.uses_tree_diff() && self.tree_diff.is_none() {
             return output;
         }
 
         let Some(git_store) = self.git_store.upgrade() else {
             return output;
         };
+        if matches!(self.diff_base, DiffBase::Commit { .. }) {
+            return self.load_commit_buffers(&repo, &git_store, cx);
+        }
         {
             let mut seen = HashSet::default();
 
@@ -352,6 +411,7 @@ impl DiffBufferList {
                             .and_then(|diff| diff.entries.get(&item.repo_path)),
                     )
                     .then_some(item.status),
+                    DiffBase::Commit { .. } => None,
                 };
                 let Some(status) = status.filter(|status| status.has_changes()) else {
                     continue;
@@ -411,6 +471,80 @@ impl DiffBufferList {
                     file_status: diff_status_to_file_status(branch_diff),
                 });
             }
+        }
+        output.sort_by(|left, right| left.repo_path.cmp(&right.repo_path));
+        output
+    }
+
+    /// Builds commit-local buffers from the direct commit-to-worktree tree
+    /// diff, overlaying repository status so untracked additions and conflicts
+    /// appear exactly once with a status relative to the selected commit.
+    fn load_commit_buffers(
+        &self,
+        repo: &Entity<Repository>,
+        git_store: &Entity<GitStore>,
+        cx: &mut Context<Self>,
+    ) -> Vec<DiffBuffer> {
+        let Some(tree_diff) = self.tree_diff.as_ref() else {
+            return Vec::new();
+        };
+        let repo_snapshot = repo.read(cx);
+        let mut entries: std::collections::BTreeMap<
+            RepoPath,
+            (Option<TreeDiffStatus>, FileStatus),
+        > = std::collections::BTreeMap::new();
+
+        for (path, status) in tree_diff.entries.iter() {
+            entries.insert(
+                path.clone(),
+                (Some(status.clone()), diff_status_to_file_status(status)),
+            );
+        }
+
+        for item in repo_snapshot.cached_status() {
+            match entries.get_mut(&item.repo_path) {
+                Some((tree_status, file_status)) => {
+                    // A path that still exists on disk but was removed from
+                    // the index is reported as deleted by `git diff <commit>`.
+                    // Keep comparing the commit blob against the local file.
+                    if let Some(TreeDiffStatus::Deleted { old }) = tree_status
+                        && item.status.is_untracked()
+                    {
+                        *tree_status = Some(TreeDiffStatus::Modified { old: *old });
+                        *file_status = FileStatus::Tracked(TrackedStatus {
+                            index_status: StatusCode::Modified,
+                            worktree_status: StatusCode::Modified,
+                        });
+                    }
+                    if item.status.is_conflicted() {
+                        *file_status = item.status;
+                    }
+                }
+                None if item.status.is_untracked() || item.status.is_conflicted() => {
+                    entries.insert(item.repo_path.clone(), (None, item.status));
+                }
+                None => {}
+            }
+        }
+
+        let mut output = Vec::with_capacity(entries.len());
+        for (repo_path, (tree_status, file_status)) in entries {
+            let Some(project_path) = repo_snapshot.repo_path_to_project_path(&repo_path, cx) else {
+                continue;
+            };
+            let task = Self::load_buffer(
+                self.diff_base.clone(),
+                tree_status,
+                project_path,
+                repo.clone(),
+                git_store.clone(),
+                cx,
+            );
+            output.push(DiffBuffer {
+                repo_path,
+                load: task,
+                file_status,
+            });
         }
         output.sort_by(|left, right| left.repo_path.cmp(&right.repo_path));
         output
@@ -484,6 +618,19 @@ impl DiffBufferList {
                     };
                     (buffer, diff)
                 }
+                DiffBase::Commit { .. } => {
+                    let oid = match branch_diff {
+                        Some(git::status::TreeDiffStatus::Modified { old, .. })
+                        | Some(git::status::TreeDiffStatus::Deleted { old }) => Some(old),
+                        Some(git::status::TreeDiffStatus::Added { .. }) | None => None,
+                    };
+                    let diff = git_store
+                        .update(cx, |git_store, cx| {
+                            git_store.open_diff_since(oid, buffer.clone(), repo, cx)
+                        })
+                        .await?;
+                    (buffer, diff)
+                }
             };
             let conflict_set = if load_conflict_set {
                 Some(
@@ -505,6 +652,53 @@ impl DiffBufferList {
         }
         .boxed_local()
     }
+}
+
+fn build_commit_statuses(
+    snapshot: &RepositorySnapshot,
+    tree_diff: &TreeDiff,
+) -> SumTree<StatusEntry> {
+    let mut entries = tree_diff
+        .entries
+        .iter()
+        .map(|(repo_path, status)| {
+            (
+                repo_path.clone(),
+                StatusEntry {
+                    repo_path: repo_path.clone(),
+                    status: diff_status_to_file_status(status),
+                    diff_stat: None,
+                    staged_diff_stat: None,
+                    unstaged_diff_stat: None,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    for entry in snapshot.statuses_by_path.iter() {
+        match entries.get_mut(&entry.repo_path) {
+            Some(existing) => {
+                if let Some(TreeDiffStatus::Deleted { .. }) =
+                    tree_diff.entries.get(&entry.repo_path)
+                    && entry.status.is_untracked()
+                {
+                    existing.status = FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Modified,
+                        worktree_status: StatusCode::Modified,
+                    });
+                }
+                if entry.status.is_conflicted() {
+                    existing.status = entry.status;
+                }
+            }
+            None if entry.status.is_untracked() || entry.status.is_conflicted() => {
+                entries.insert(entry.repo_path.clone(), entry.clone());
+            }
+            None => {}
+        }
+    }
+    let mut entries = entries.into_values().collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.repo_path.cmp(&right.repo_path));
+    SumTree::from_iter(entries, ())
 }
 
 fn build_statuses(
@@ -582,4 +776,277 @@ pub struct DiffBuffer {
     pub file_status: FileStatus,
     /// Not started until polled, so the consumer controls load concurrency.
     pub load: LocalBoxFuture<'static, Result<LoadedDiffBuffer>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Project;
+    use fs::FakeFs;
+    use gpui::{AppContext as _, TestAppContext};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::path::Path;
+    use util::path;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_local_lists_direct_diff_and_untracked_paths(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "modified.txt": "local\n",
+                "untracked.txt": "new\n",
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("modified.txt", "commit\n".into()),
+                ("deleted.txt", "commit\n".into()),
+            ],
+            "head",
+        );
+        let commit_oids = fs.set_commit_content_for_repo(
+            Path::new(path!("/project/.git")),
+            "selected-commit",
+            &[
+                ("modified.txt", "commit\n".into()),
+                ("deleted.txt", "commit\n".into()),
+            ],
+        );
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (
+                    "modified.txt",
+                    FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Modified,
+                    }),
+                ),
+                ("untracked.txt", FileStatus::Untracked),
+            ],
+        );
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (git_store, repo) = project.read_with(cx, |project, cx| {
+            (
+                project.git_store().clone(),
+                project.active_repository(cx).expect("repository"),
+            )
+        });
+        let list = cx.new(|cx| {
+            DiffBufferList::new(
+                DiffBase::Commit {
+                    commit_sha: "selected-commit".into(),
+                },
+                git_store,
+                Some(repo),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        list.update(cx, |list, cx| {
+            assert!(!list.is_awaiting_tree_diff());
+            let buffers = list.load_buffers(cx);
+            assert_eq!(
+                buffers
+                    .iter()
+                    .map(|buffer| buffer.repo_path.as_unix_str().to_string())
+                    .collect::<Vec<_>>(),
+                ["deleted.txt", "modified.txt", "untracked.txt"]
+            );
+            assert_eq!(
+                buffers
+                    .iter()
+                    .find(|buffer| buffer.repo_path.as_unix_str() == "modified.txt")
+                    .unwrap()
+                    .file_status,
+                FileStatus::Tracked(TrackedStatus {
+                    index_status: StatusCode::Modified,
+                    worktree_status: StatusCode::Modified,
+                })
+            );
+            assert_eq!(
+                buffers
+                    .iter()
+                    .find(|buffer| buffer.repo_path.as_unix_str() == "untracked.txt")
+                    .unwrap()
+                    .file_status,
+                FileStatus::Untracked
+            );
+            assert_eq!(
+                list.status_for_path(&RepoPath::new("modified.txt").unwrap(), cx),
+                Some(FileStatus::Tracked(TrackedStatus {
+                    index_status: StatusCode::Modified,
+                    worktree_status: StatusCode::Modified,
+                }))
+            );
+            assert_eq!(
+                list.base_oid_for_path(&RepoPath::new("modified.txt").unwrap()),
+                Some(Some(commit_oids[0]))
+            );
+            assert_eq!(
+                list.base_oid_for_path(&RepoPath::new("untracked.txt").unwrap()),
+                Some(None)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_local_reports_error_and_recovers_on_retry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "file.txt": "local\n"}),
+        )
+        .await;
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file.txt", "commit\n".into())],
+            "head",
+        );
+        fs.set_commit_content_for_repo(
+            Path::new(path!("/project/.git")),
+            "selected-commit",
+            &[("file.txt", "commit\n".into())],
+        );
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file.txt", git::status::StatusCode::Modified.worktree())],
+        );
+        fs.simulate_diff_tree_error_for_repo(
+            Path::new(path!("/project/.git")),
+            Some("simulated diff failure".into()),
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (git_store, repo) = project.read_with(cx, |project, cx| {
+            (
+                project.git_store().clone(),
+                project.active_repository(cx).expect("repository"),
+            )
+        });
+        let list = cx.new(|cx| {
+            DiffBufferList::new(
+                DiffBase::Commit {
+                    commit_sha: "selected-commit".into(),
+                },
+                git_store,
+                Some(repo),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        list.read_with(cx, |list, _| {
+            assert!(
+                list.tree_diff_error()
+                    .is_some_and(|error| error.as_ref().contains("simulated diff failure"))
+            );
+        });
+
+        fs.simulate_diff_tree_error_for_repo(Path::new(path!("/project/.git")), None);
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[(
+                "file.txt",
+                FileStatus::Tracked(TrackedStatus {
+                    index_status: StatusCode::Modified,
+                    worktree_status: StatusCode::Modified,
+                }),
+            )],
+        );
+        cx.run_until_parked();
+
+        list.update(cx, |list, cx| {
+            assert_eq!(list.tree_diff_error(), None);
+            assert!(!list.is_awaiting_tree_diff());
+            assert_eq!(
+                list.load_buffers(cx)
+                    .iter()
+                    .map(|buffer| buffer.repo_path.as_unix_str().to_string())
+                    .collect::<Vec<_>>(),
+                ["file.txt"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_local_loads_selected_old_and_local_contents(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "local\n",
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file.txt", "commit\n".into())],
+            "head",
+        );
+        let commit_oids = fs.set_commit_content_for_repo(
+            Path::new(path!("/project/.git")),
+            "selected-commit",
+            &[("file.txt", "commit\n".into())],
+        );
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (git_store, repo) = project.read_with(cx, |project, cx| {
+            (
+                project.git_store().clone(),
+                project.active_repository(cx).expect("repository"),
+            )
+        });
+        let list = cx.new(|cx| {
+            DiffBufferList::new(
+                DiffBase::Commit {
+                    commit_sha: "selected-commit".into(),
+                },
+                git_store,
+                Some(repo),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let load = list.update(cx, |list, cx| {
+            assert_eq!(
+                list.base_oid_for_path(&RepoPath::new("file.txt").unwrap()),
+                Some(Some(commit_oids[0]))
+            );
+            list.load_buffers(cx)
+                .into_iter()
+                .find(|buffer| buffer.repo_path.as_unix_str() == "file.txt")
+                .expect("file should be listed")
+                .load
+        });
+        let loaded = load.await.expect("buffer should load");
+
+        let (display_text, base_text) = loaded.diff.read_with(cx, |diff, cx| {
+            (
+                loaded.display_buffer.read(cx).text(),
+                diff.snapshot(cx).base_text_string(),
+            )
+        });
+        assert_eq!(display_text, "local\n");
+        assert_eq!(base_text.as_deref(), Some("commit\n"));
+    }
 }

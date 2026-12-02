@@ -40,6 +40,7 @@ use crate::{
 
 pub mod branch_diff;
 pub mod branch_picker;
+mod changed_files;
 mod commit_context_menu;
 mod commit_modal;
 pub mod commit_tooltip;
@@ -401,8 +402,8 @@ fn file_diff_entry(
                         diff_base @ (DiffBase::Head | DiffBase::Index | DiffBase::Staged) => {
                             Some(diff_base.clone())
                         }
-                        // SoloDiffView does not load merge-base diffs.
-                        DiffBase::Merge { .. } => None,
+                        // SoloDiffView does not load merge-base or commit-local diffs.
+                        DiffBase::Merge { .. } | DiffBase::Commit { .. } => None,
                     }
                 })
                 .unwrap_or(DiffBase::Head);
@@ -1664,6 +1665,67 @@ mod view_commit_tests {
     }
 
     #[gpui::test]
+    async fn test_compare_with_local_from_commit_context_menu(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        let head = Oid::try_from("abcdef1234567890abcdef1234567890abcdef12")
+            .expect("HEAD SHA should be valid");
+        let selected_commit = Oid::try_from("1234567890abcdef1234567890abcdef12345678")
+            .expect("selected commit SHA should be valid");
+        fs.set_head_for_repo(Path::new("/root/project/.git"), &[], head.to_string());
+        let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        cx.executor().run_until_parked();
+
+        let (repository, focus_handle, workspace_handle) = workspace
+            .update(cx, |workspace, _, cx| {
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .expect("active repository should exist");
+                (repository, workspace.focus_handle(cx), cx.weak_entity())
+            })
+            .expect("workspace should exist");
+        let context_menu = cx.update(|window, cx| {
+            commit_context_menu::commit_context_menu(
+                commit_context_menu::CommitContextMenuData {
+                    sha: selected_commit,
+                    tag_names: Vec::new(),
+                },
+                commit_context_menu::CommitContextMenuSource::GitPanel,
+                None,
+                focus_handle,
+                Some(repository.downgrade()),
+                workspace_handle,
+                window,
+                cx,
+            )
+        });
+
+        context_menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
+            menu.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace
+            .update(cx, |workspace, _, cx| {
+                let branch_diff = workspace
+                    .items_of_type::<crate::branch_diff::BranchDiff>(cx)
+                    .next()
+                    .expect("a local comparison should be open");
+                assert!(matches!(
+                    branch_diff.read(cx).diff_base(cx),
+                    DiffBase::Commit { commit_sha }
+                        if commit_sha.as_ref() == selected_commit.to_string()
+                ));
+            })
+            .expect("workspace should exist");
+    }
+
+    #[gpui::test]
     async fn test_create_tag_from_commit_context_menu(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = setup_git_repo(cx).await;
@@ -1704,6 +1766,7 @@ mod view_commit_tests {
 
         context_menu.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
             menu.select_next(&menu::SelectNext, window, cx);
             menu.select_next(&menu::SelectNext, window, cx);
             menu.confirm(&Confirm, window, cx);

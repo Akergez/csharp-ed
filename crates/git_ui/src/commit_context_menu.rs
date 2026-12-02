@@ -46,6 +46,7 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
+    let has_repository = repository.is_some();
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
@@ -76,6 +77,28 @@ pub(crate) fn commit_context_menu(
                         cx,
                     );
                 }
+            })
+            .when(has_repository, |menu| {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                menu.entry("Compare with Local", None, move |window, cx| {
+                    let Some(repository) = repository.as_ref().and_then(WeakEntity::upgrade) else {
+                        return;
+                    };
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            let project = workspace.project().clone();
+                            crate::branch_diff::BranchDiff::deploy_commit_local(
+                                workspace,
+                                project,
+                                repository,
+                                SharedString::from(sha.to_string()),
+                                window,
+                                cx,
+                            );
+                        })
+                        .ok();
+                })
             })
             .entry(
                 "Copy SHA",

@@ -1931,7 +1931,9 @@ impl GitRepository for RealGitRepository {
         let working_directory = self.working_directory.clone();
         let merge_base_ref = match &request {
             DiffTreeType::MergeBaseWithWorktree { base } => Some(base.clone()),
-            DiffTreeType::MergeBase { .. } | DiffTreeType::Since { .. } => None,
+            DiffTreeType::MergeBase { .. }
+            | DiffTreeType::WithWorktree { .. }
+            | DiffTreeType::Since { .. } => None,
         };
 
         let args = match request {
@@ -1955,6 +1957,17 @@ impl GitRepository for RealGitRepository {
                 "--abbrev=64",
                 "--no-renames",
                 "--merge-base",
+                base.as_str(),
+                "--",
+            ]
+            .map(OsString::from)
+            .to_vec(),
+            DiffTreeType::WithWorktree { base } => [
+                "diff",
+                "--raw",
+                "-z",
+                "--abbrev=64",
+                "--no-renames",
                 base.as_str(),
                 "--",
             ]
@@ -4688,6 +4701,135 @@ mod tests {
                     TreeDiffStatus::Modified { old: base_oid },
                 )]),
             }
+        );
+    }
+
+    #[gpui::test]
+    async fn test_with_worktree_diff_uses_selected_commit_as_old_endpoint(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("file.txt");
+        fs::write(&file_path, "base\n").unwrap();
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "base"]);
+        let base_oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD:file.txt"])
+            .parse()
+            .unwrap();
+
+        git_command(repo_dir.path(), ["checkout", "-b", "side"]);
+        fs::write(&file_path, "side\n").unwrap();
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "side"]);
+        let side_oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD:file.txt"])
+            .parse()
+            .unwrap();
+        let side_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
+
+        git_command(repo_dir.path(), ["checkout", "-"]);
+        fs::write(&file_path, "main\n").unwrap();
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "main"]);
+
+        fs::write(&file_path, "local\n").unwrap();
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let direct = repository
+            .diff_tree(DiffTreeType::WithWorktree {
+                base: side_sha.clone().into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.entries.get(&RepoPath::new("file.txt").unwrap()),
+            Some(&TreeDiffStatus::Modified { old: side_oid })
+        );
+
+        let merge_base = repository
+            .diff_tree(DiffTreeType::MergeBaseWithWorktree {
+                base: side_sha.into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            merge_base.entries.get(&RepoPath::new("file.txt").unwrap()),
+            Some(&TreeDiffStatus::Modified { old: base_oid })
+        );
+    }
+
+    #[gpui::test]
+    async fn test_with_worktree_diff_reports_added_modified_and_deleted_paths(
+        cx: &mut TestAppContext,
+    ) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        for (name, contents) in [
+            ("modified.txt", "base\n"),
+            ("deleted.txt", "base\n"),
+            ("staged.txt", "base\n"),
+        ] {
+            fs::write(repo_dir.path().join(name), contents).unwrap();
+        }
+        git_command(repo_dir.path(), ["add", "."]);
+        git_command(repo_dir.path(), ["commit", "-m", "base"]);
+        let sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
+        let modified_oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD:modified.txt"])
+            .parse()
+            .unwrap();
+        let deleted_oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD:deleted.txt"])
+            .parse()
+            .unwrap();
+        let staged_oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD:staged.txt"])
+            .parse()
+            .unwrap();
+
+        fs::write(repo_dir.path().join("added.txt"), "added\n").unwrap();
+        git_command(repo_dir.path(), ["add", "added.txt"]);
+        fs::write(repo_dir.path().join("modified.txt"), "unstaged\n").unwrap();
+        fs::remove_file(repo_dir.path().join("deleted.txt")).unwrap();
+        fs::write(repo_dir.path().join("staged.txt"), "staged\n").unwrap();
+        git_command(repo_dir.path(), ["add", "staged.txt"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let diff = repository
+            .diff_tree(DiffTreeType::WithWorktree { base: sha.into() })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            diff.entries,
+            HashMap::from_iter([
+                (RepoPath::new("added.txt").unwrap(), TreeDiffStatus::Added),
+                (
+                    RepoPath::new("deleted.txt").unwrap(),
+                    TreeDiffStatus::Deleted { old: deleted_oid }
+                ),
+                (
+                    RepoPath::new("modified.txt").unwrap(),
+                    TreeDiffStatus::Modified { old: modified_oid }
+                ),
+                (
+                    RepoPath::new("staged.txt").unwrap(),
+                    TreeDiffStatus::Modified { old: staged_oid }
+                ),
+            ])
         );
     }
 

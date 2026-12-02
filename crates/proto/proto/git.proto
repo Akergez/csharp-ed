@@ -586,6 +586,9 @@ message GetTreeDiff {
   string base = 4;
   string head = 5;
   bool includes_worktree = 6;
+  // Compares `base` directly with the working tree without rewriting either
+  // endpoint through a merge base.
+  bool direct_worktree = 7;
 }
 
 message GetTreeDiffResponse {

@@ -6922,6 +6922,17 @@ impl GitPanel {
         path + file_name + depth * 2
     }
 
+    fn render_tree_view_toggle(&self, cx: &App) -> impl IntoElement {
+        let tree_view = GitPanelSettings::get_global(cx).tree_view;
+        IconButton::new("git-panel-tree-view-toggle", IconName::ListTree)
+            .icon_size(IconSize::Small)
+            .toggle_state(tree_view)
+            .tooltip(|_, cx| Tooltip::for_action("Toggle Tree View", &ToggleTreeView, cx))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(ToggleTreeView), cx);
+            })
+    }
+
     fn render_view_options_menu(&self, id: impl Into<ElementId>) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
         // The branch list has a single section, so grouping doesn't apply.
@@ -7412,6 +7423,7 @@ impl GitPanel {
                     h_flex()
                         .gap_1()
                         .child(self.render_view_options_menu("view_options_menu"))
+                        .child(self.render_tree_view_toggle(cx))
                         .when(!is_branch_mode, |this| {
                             this.child(self.render_git_changes_actions_button(cx))
                         }),
@@ -14782,6 +14794,121 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_tree_view_toggle_preserves_grouping_and_entries(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "src": {
+                    "tracked.rs": "fn main() {}",
+                    "untracked.rs": "pub fn util() {}",
+                },
+            }),
+        )
+        .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("src/tracked.rs", StatusCode::Modified.worktree()),
+                ("src/untracked.rs", FileStatus::Untracked),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+
+        cx.executor().run_until_parked();
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let git_panel = settings.git_panel.get_or_insert_default();
+                    git_panel.tree_view = Some(false);
+                    git_panel.group_by = Some(GitPanelGroupBy::Status);
+                })
+            });
+        });
+
+        let panel = workspace.update_in(cx, GitPanel::new);
+        let handle = cx.update_window_entity(&panel, |panel, _, _| {
+            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+        });
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        handle.await;
+
+        let entries_before = panel.read_with(cx, |panel, _| {
+            let mut paths = panel
+                .entries
+                .iter()
+                .filter_map(|entry| entry.status_entry().map(|entry| entry.repo_path.clone()))
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        });
+        assert!(entries_before.len() >= 2);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_tree_view(&ToggleTreeView, window, cx);
+        });
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            let settings = GitPanelSettings::get_global(cx);
+            assert!(settings.tree_view);
+            assert_eq!(settings.group_by, GitPanelGroupBy::Status);
+            assert!(panel.view_mode.tree_state().is_some());
+            let mut paths = panel
+                .entries
+                .iter()
+                .filter_map(|entry| entry.status_entry().map(|entry| entry.repo_path.clone()))
+                .collect::<Vec<_>>();
+            paths.sort();
+            assert_eq!(paths, entries_before);
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_tree_view(&ToggleTreeView, window, cx);
+        });
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            let settings = GitPanelSettings::get_global(cx);
+            assert!(!settings.tree_view);
+            assert_eq!(settings.group_by, GitPanelGroupBy::Status);
+            assert!(panel.view_mode.tree_state().is_none());
+            let mut paths = panel
+                .entries
+                .iter()
+                .filter_map(|entry| entry.status_entry().map(|entry| entry.repo_path.clone()))
+                .collect::<Vec<_>>();
+            paths.sort();
+            assert_eq!(paths, entries_before);
+        });
+    }
+
+    #[gpui::test]
     async fn test_tree_view_reveals_collapsed_parent_on_select_entry_by_path(
         cx: &mut TestAppContext,
     ) {
@@ -18277,7 +18404,10 @@ mod tests {
                 .items_of_type::<BranchDiff>(cx)
                 .filter_map(|branch_diff| match branch_diff.read(cx).diff_base(cx) {
                     DiffBase::Merge { base_ref } => Some(base_ref.to_string()),
-                    DiffBase::Head | DiffBase::Index | DiffBase::Staged => None,
+                    DiffBase::Head
+                    | DiffBase::Index
+                    | DiffBase::Staged
+                    | DiffBase::Commit { .. } => None,
                 })
                 .collect()
         })

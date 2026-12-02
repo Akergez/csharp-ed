@@ -49,6 +49,12 @@ struct BufferSubscriptions {
     _conflict_set_subscription: Option<Subscription>,
 }
 
+pub enum DiffMultibufferEvent {
+    /// The single-file presentation selected a different path, such as when the
+    /// previously selected path stopped differing.
+    SelectedPathChanged(Option<RepoPath>),
+}
+
 pub struct DiffMultibuffer {
     multibuffer: Entity<MultiBuffer>,
     branch_diff: Entity<diff_buffer_list::DiffBufferList>,
@@ -59,6 +65,9 @@ pub struct DiffMultibuffer {
     pending_scroll: Option<PathKey>,
     review_comment_count: usize,
     empty_label: SharedString,
+    single_file: bool,
+    selected_path: Option<RepoPath>,
+    selection_generation: u64,
     _task: Task<Result<()>>,
     _subscription: Subscription,
 }
@@ -71,6 +80,55 @@ impl DiffMultibuffer {
         configure_editor: impl FnOnce(&mut SplittableEditor, &mut Context<SplittableEditor>) + 'static,
         project: Entity<Project>,
         workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_impl(
+            branch_diff,
+            multibuffer_capability,
+            empty_label,
+            configure_editor,
+            project,
+            workspace,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    /// Creates a diff that lists every changed file but only loads and shows the
+    /// selected one.
+    pub(crate) fn new_single_file(
+        branch_diff: Entity<diff_buffer_list::DiffBufferList>,
+        multibuffer_capability: Capability,
+        empty_label: impl Into<SharedString>,
+        configure_editor: impl FnOnce(&mut SplittableEditor, &mut Context<SplittableEditor>) + 'static,
+        project: Entity<Project>,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_impl(
+            branch_diff,
+            multibuffer_capability,
+            empty_label,
+            configure_editor,
+            project,
+            workspace,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    fn new_impl(
+        branch_diff: Entity<diff_buffer_list::DiffBufferList>,
+        multibuffer_capability: Capability,
+        empty_label: impl Into<SharedString>,
+        configure_editor: impl FnOnce(&mut SplittableEditor, &mut Context<SplittableEditor>) + 'static,
+        project: Entity<Project>,
+        workspace: Entity<Workspace>,
+        single_file: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -171,6 +229,9 @@ impl DiffMultibuffer {
             pending_scroll: None,
             review_comment_count: 0,
             empty_label: empty_label.into(),
+            single_file,
+            selected_path: None,
+            selection_generation: 0,
             _task: task,
             _subscription: Subscription::join(
                 branch_diff_subscription,
@@ -181,6 +242,29 @@ impl DiffMultibuffer {
 
     pub(crate) fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
         self.branch_diff.read(cx).diff_base()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn selected_path(&self) -> Option<&RepoPath> {
+        self.selected_path.as_ref()
+    }
+
+    pub(crate) fn set_selected_path(
+        &mut self,
+        path: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_path == path {
+            return;
+        }
+        self.selected_path = path;
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.pending_scroll.take();
+        self._task = window.spawn(cx, {
+            let this = cx.weak_entity();
+            async |cx| Self::refresh(this, cx).await
+        });
     }
 
     pub(crate) fn branch_diff(&self) -> &Entity<diff_buffer_list::DiffBufferList> {
@@ -600,68 +684,96 @@ impl DiffMultibuffer {
 
     #[instrument(skip(this, cx))]
     pub(crate) async fn refresh(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> Result<()> {
-        let (entries, list_was_loading) = this.update(cx, |this, cx| {
-            let (repo, buffers_to_load, list_was_loading) =
-                this.branch_diff.update(cx, |branch_diff, cx| {
-                    let load_buffers = branch_diff.load_buffers(cx);
-                    (
-                        branch_diff.repo().cloned(),
-                        load_buffers,
-                        branch_diff.is_awaiting_tree_diff(),
-                    )
-                });
-            let mut previous_paths = this
-                .multibuffer
-                .read(cx)
-                .snapshot(cx)
-                .buffers_with_paths()
-                .map(|(buffer_snapshot, path_key)| (path_key.clone(), buffer_snapshot.remote_id()))
-                .collect::<HashMap<_, _>>();
-
-            let mut entries = BTreeMap::new();
-            let mut live_repo_paths = HashSet::default();
-            if let Some(repo) = repo {
-                let repo = repo.read(cx);
-                for diff_buffer in buffers_to_load {
-                    live_repo_paths.insert(diff_buffer.repo_path.clone());
-                    let path_key = project_diff_path_key(
-                        &repo,
-                        &diff_buffer.repo_path,
-                        diff_buffer.file_status,
-                        cx,
-                    );
-                    previous_paths.remove(&path_key);
-                    entries.insert(path_key, diff_buffer);
-                }
-            }
-
-            let repo_path_by_display_id = this
-                .buffer_subscriptions
-                .iter()
-                .map(|(repo_path, sub)| {
-                    (sub.display_buffer.read(cx).remote_id(), repo_path.clone())
-                })
-                .collect::<HashMap<_, _>>();
-
-            this.editor.update(cx, |editor, cx| {
-                for (path, buffer_id) in previous_paths {
-                    if let Some(repo_path) = repo_path_by_display_id.get(&buffer_id) {
-                        this.buffer_subscriptions.remove(repo_path);
-                    }
-                    editor.rhs_editor().update(cx, |editor, cx| {
-                        conflict_view::buffers_removed(editor, &[buffer_id], cx);
+        let (entries, list_was_loading, generation, single_file) =
+            this.update(cx, |this, cx| {
+                let generation = this.selection_generation;
+                let single_file = this.single_file;
+                let (repo, buffers_to_load, list_was_loading) =
+                    this.branch_diff.update(cx, |branch_diff, cx| {
+                        let load_buffers = branch_diff.load_buffers(cx);
+                        (
+                            branch_diff.repo().cloned(),
+                            load_buffers,
+                            branch_diff.is_awaiting_tree_diff(),
+                        )
                     });
-                    let _span = ztracing::info_span!("remove_excerpts_for_path");
-                    _span.enter();
-                    editor.remove_excerpts_for_path(path, cx);
+                let mut previous_paths = this
+                    .multibuffer
+                    .read(cx)
+                    .snapshot(cx)
+                    .buffers_with_paths()
+                    .map(|(buffer_snapshot, path_key)| {
+                        (path_key.clone(), buffer_snapshot.remote_id())
+                    })
+                    .collect::<HashMap<_, _>>();
+
+                let mut entries = BTreeMap::new();
+                if let Some(repo) = repo {
+                    let repo = repo.read(cx);
+                    for diff_buffer in buffers_to_load {
+                        let path_key = project_diff_path_key(
+                            &repo,
+                            &diff_buffer.repo_path,
+                            diff_buffer.file_status,
+                            cx,
+                        );
+                        entries.insert(path_key, diff_buffer);
+                    }
                 }
-            });
 
-            this.buffer_subscriptions
-                .retain(|repo_path, _| live_repo_paths.contains(repo_path));
+                if single_file {
+                    let selected_target = this
+                        .selected_path
+                        .as_ref()
+                        .filter(|path| entries.values().any(|buffer| &buffer.repo_path == *path))
+                        .cloned()
+                        .or_else(|| {
+                            entries
+                                .values()
+                                .next()
+                                .map(|buffer| buffer.repo_path.clone())
+                        });
+                    if let Some(target) = &selected_target {
+                        entries.retain(|_, buffer| &buffer.repo_path == target);
+                    } else {
+                        entries.clear();
+                    }
+                    this.selected_path = selected_target;
+                }
 
-            (entries, list_was_loading)
-        })?;
+                previous_paths.retain(|path_key, _| !entries.contains_key(path_key));
+                let live_repo_paths = entries
+                    .values()
+                    .map(|buffer| buffer.repo_path.clone())
+                    .collect::<HashSet<_>>();
+
+                let repo_path_by_display_id = this
+                    .buffer_subscriptions
+                    .iter()
+                    .map(|(repo_path, sub)| {
+                        (sub.display_buffer.read(cx).remote_id(), repo_path.clone())
+                    })
+                    .collect::<HashMap<_, _>>();
+
+                this.editor.update(cx, |editor, cx| {
+                    for (path, buffer_id) in previous_paths {
+                        if let Some(repo_path) = repo_path_by_display_id.get(&buffer_id) {
+                            this.buffer_subscriptions.remove(repo_path);
+                        }
+                        editor.rhs_editor().update(cx, |editor, cx| {
+                            conflict_view::buffers_removed(editor, &[buffer_id], cx);
+                        });
+                        let _span = ztracing::info_span!("remove_excerpts_for_path");
+                        _span.enter();
+                        editor.remove_excerpts_for_path(path, cx);
+                    }
+                });
+
+                this.buffer_subscriptions
+                    .retain(|repo_path, _| live_repo_paths.contains(repo_path));
+
+                (entries, list_was_loading, generation, single_file)
+            })?;
 
         let mut buffers_to_fold = Vec::new();
 
@@ -683,6 +795,12 @@ impl DiffMultibuffer {
             if let Some(loaded_buffer) = loaded.log_err() {
                 cx.update(|window, cx| {
                     this.update(cx, |this, cx| {
+                        if this.selection_generation != generation {
+                            return;
+                        }
+                        if single_file && this.selected_path.as_ref() != Some(&repo_path) {
+                            return;
+                        }
                         if let Some(buffer_id) = this.register_buffer(
                             repo_path,
                             path_key,
@@ -702,6 +820,9 @@ impl DiffMultibuffer {
             }
         }
         this.update(cx, |this, cx| {
+            if this.selection_generation != generation {
+                return;
+            }
             if !buffers_to_fold.is_empty() {
                 this.editor.update(cx, |editor, cx| {
                     editor
@@ -713,6 +834,11 @@ impl DiffMultibuffer {
             // waits for the refresh that brings them.
             if !list_was_loading {
                 this.pending_scroll.take();
+            }
+            if single_file {
+                cx.emit(DiffMultibufferEvent::SelectedPathChanged(
+                    this.selected_path.clone(),
+                ));
             }
             cx.notify();
         })?;
@@ -874,6 +1000,7 @@ impl DiffMultibuffer {
 }
 
 impl EventEmitter<EditorEvent> for DiffMultibuffer {}
+impl EventEmitter<DiffMultibufferEvent> for DiffMultibuffer {}
 
 impl Focusable for DiffMultibuffer {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -889,6 +1016,8 @@ impl Render for DiffMultibuffer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
+        let tree_diff_error = self.branch_diff.read(cx).tree_diff_error().cloned();
+        let has_error = tree_diff_error.is_some() && !is_loading;
         let empty_label = self.empty_label.clone();
 
         div()
@@ -909,7 +1038,7 @@ impl Render for DiffMultibuffer {
                         .into_any_element(),
                 )
             })
-            .when(is_empty && !is_loading, |el| {
+            .when(is_empty && !is_loading && !has_error, |el| {
                 let remote_button = if let Some(panel) = self
                     .workspace
                     .upgrade()
@@ -951,7 +1080,20 @@ impl Render for DiffMultibuffer {
                         ),
                 )
             })
-            .when(!is_empty, |el| el.child(self.editor.clone()))
+            .when(!is_empty && !has_error, |el| el.child(self.editor.clone()))
+            .when_some(tree_diff_error.filter(|_| !is_loading), |el, error| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Label::new(error).color(Color::Muted))
+                        .child(
+                            Label::new("The list refreshes when the repository changes.")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
     }
 }
 

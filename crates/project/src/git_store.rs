@@ -386,13 +386,13 @@ fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     Ok(text)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CommitDiff {
     pub files: Vec<CommitFile>,
     pub is_shallow_boundary: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CommitFile {
     pub path: RepoPath,
     pub old_text: Option<String>,
@@ -4829,7 +4829,11 @@ impl GitStore {
         mut cx: AsyncApp,
     ) -> Result<proto::GetTreeDiffResponse> {
         let repository_id = RepositoryId(request.payload.repository_id);
-        let diff_type = if request.payload.includes_worktree {
+        let diff_type = if request.payload.direct_worktree {
+            DiffTreeType::WithWorktree {
+                base: request.payload.base.into(),
+            }
+        } else if request.payload.includes_worktree {
             DiffTreeType::MergeBaseWithWorktree {
                 base: request.payload.base.into(),
             }
@@ -9951,14 +9955,18 @@ impl Repository {
                     backend.diff_tree(diff_type).await
                 }
                 RepositoryState::Remote(RemoteRepositoryState { client, project_id }) => {
-                    let (is_merge, includes_worktree, base, head) = match diff_type {
-                        DiffTreeType::MergeBase { base, head } => (true, false, base, head),
+                    let (is_merge, includes_worktree, direct_worktree, base, head) = match diff_type
+                    {
+                        DiffTreeType::MergeBase { base, head } => (true, false, false, base, head),
                         // Older servers ignore `includes_worktree` and use the existing fields,
                         // so HEAD keeps this request valid as a committed-only fallback.
                         DiffTreeType::MergeBaseWithWorktree { base } => {
-                            (true, true, base, "HEAD".into())
+                            (true, true, false, base, "HEAD".into())
                         }
-                        DiffTreeType::Since { base, head } => (false, false, base, head),
+                        DiffTreeType::WithWorktree { base } => {
+                            (false, false, true, base, "HEAD".into())
+                        }
+                        DiffTreeType::Since { base, head } => (false, false, false, base, head),
                     };
                     let response = client
                         .request(proto::GetTreeDiff {
@@ -9968,6 +9976,7 @@ impl Repository {
                             base: base.to_string(),
                             head: head.to_string(),
                             includes_worktree,
+                            direct_worktree,
                         })
                         .await?;
 
