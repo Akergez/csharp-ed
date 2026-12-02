@@ -420,7 +420,7 @@ fn transform_settings_for_roslyn(settings: Value) -> Value {
                 }
             } else if key.contains('.') {
                 // Already in roslyn-format settings.
-                config_map.insert(key.clone(), value.clone());
+                config_map.insert(key, value);
             }
         }
     }

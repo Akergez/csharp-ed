@@ -25,8 +25,16 @@ public sealed class NuGetService
 
     private readonly IReadOnlyList<SourceRepository> _sources;
 
-    public NuGetService()
+    public NuGetService(IReadOnlyList<string>? sourceUrls = null)
     {
+        if (sourceUrls is { Count: > 0 })
+        {
+            _sources = sourceUrls
+                .Select(url => Repository.Factory.GetCoreV3(url))
+                .ToList();
+            return;
+        }
+
         try
         {
             var settings = Settings.LoadDefaultSettings(root: null);

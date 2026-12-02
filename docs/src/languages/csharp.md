@@ -197,13 +197,11 @@ specific project, pass `--project`:
 
 ```json [settings]
 {
-  "debugger": {
-    "adapters": {
-      "netcoredbg": {
-        "binary": {
-          "path": "/path/to/netcoredbg"
-        }
-      }
+  "dap": {
+    "netcoredbg": {
+      "binary": "/path/to/netcoredbg",
+      "args": ["--interpreter=vscode"],
+      "env": {}
     }
   }
 }
@@ -211,6 +209,134 @@ specific project, pass `--project`:
 
 For attaching to a process, configure the debug configuration with
 `"request": "attach"` and a `"processId"`.
+
+## Solution Explorer {#solution-explorer}
+
+Solution Explorer shows the logical structure of a `.sln` or `.slnx` file:
+solution folders, projects, nested and linked files, project references, and
+NuGet packages. It is a separate dockable panel and does not replace the
+file-based Project Panel.
+
+Open it with `ctrl-shift-alt-e` (`cmd-shift-alt-e` on macOS), from the status
+bar button, or by toggling it from the command palette.
+
+The panel requires:
+
+- a local workspace that has been granted trust, since loading the model runs
+  MSBuild and `dotnet`;
+- the Roslyn language server, which is used to read the solution. If C# is
+  configured to run only `csharp-ls` or OmniSharp, the panel explains the
+  limitation and keeps your language server choice unchanged.
+
+When the worktree contains exactly one `.sln` or `.slnx` file it is selected
+automatically; otherwise the panel asks which solution to open. The selection
+is remembered per workspace. Changes made outside the editor, such as
+`dotnet sln add`, reload the model automatically.
+
+Activating a file opens it in the editor, `up`/`down` move the selection,
+`left`/`right` collapse or expand a node, `enter` opens the selected file, and
+`alt-r` reveals the active editor document in the tree.
+
+Solution Explorer settings:
+
+```json [settings]
+{
+  "solution_explorer": {
+    "button": true,
+    "default_width": 300,
+    "dock": "right",
+    "starts_open": false,
+    "auto_reveal_entries": true,
+    "show_error_diagnostics": true,
+    "show_restore_status": true
+  }
+}
+```
+
+
+### Managing projects and solution folders
+
+Right-click a node in Solution Explorer for its context actions. The toolbar
+also has `New` (create a project from a .NET template), `Add` (add an existing
+`.csproj`) and `Folder` (create a solution folder).
+
+- **Create project** asks for a template, name, location and target solution
+  folder. The template is run as `dotnet new <template>` with an argument list,
+  never through a shell; the new project is added to the selected solution.
+- **Add existing project** accepts a path below the solution directory.
+- **Remove project** removes only the solution entry and keeps every file on
+  disk.
+- **Rename project** renames the `.csproj` and updates every `ProjectReference`
+  that pointed at it. If one reference cannot be rewritten, the rename is
+  rolled back.
+- **Solution folders** can be created, renamed, nested and deleted. Moving a
+  project between solution folders changes only the logical path; its physical
+  directory is not moved. Deleting a non-empty solution folder asks first and
+  lists the affected entry.
+
+### Files, virtual folders and linked files
+
+Creating, renaming, moving and deleting files and folders works from the
+project or folder context menu. Files that the SDK already includes through its
+default globs (`**/*.cs` and `**/*.resx`) do not get a duplicate explicit
+`Compile` or `EmbeddedResource` entry. Projects that disable default items, and
+non-SDK projects, get an explicit entry instead.
+
+Virtual and linked files keep their logical path and physical path separate.
+The tree marks them with `virtual` and `linked`, and opening one opens the
+physical file. Moving a file across projects shows the target physical path
+before the operation. Deletions go to `.zed/solution-trash` inside the solution
+root; the file is not silently overwritten when a target path already exists.
+
+### Project references and NuGet
+
+`Add reference` offers the other projects of the selected solution and rejects
+a reference that would create a cycle before writing any project file. Removing
+a reference updates only the selected project. A restore runs after reference
+and package changes; its output is reported separately from the file edit.
+
+`Add package` and `Update package` write a `PackageReference` and then run
+`dotnet restore`, optionally with an explicit source. Search and version
+lookups use the NuGet sources configured for the user; when a source is
+unavailable, the error is shown without changing the project and without
+printing credentials.
+
+### Configurations, platforms and build targets
+
+Create a configuration or platform from the project context menu and choose an
+existing one to copy its project mappings. Renaming copies the mappings to the
+new name before removing the old name. Deleting the configuration currently
+selected for build or run clears the selection, so the next build asks for a
+valid configuration instead of using a removed one.
+
+`Set as startup project` marks the project with `startup` in the tree and is
+remembered per solution together with the selected configuration, platform and
+target framework. For multi-targeted projects, choose the target framework from
+the same menu.
+
+The toolbar buttons run the startup project:
+
+- **Build** runs `dotnet build` with the selected configuration, platform and
+  target framework; output appears in a task terminal.
+- **Run** first builds the project and starts `dotnet run --no-build` only when
+  the build succeeded. A failed or cancelled build never starts an older
+  binary.
+- **Debug** creates a `netcoredbg` launch scenario for the built assembly,
+  working directory and launch arguments. It uses the existing
+  `dap.netcoredbg` settings (binary path, arguments and environment) rather
+  than a separate debugger mechanism.
+- **Stop** sends Ctrl-C to the focused task terminal; Cancel next to an
+  in-flight solution operation aborts it before the next write and reloads the
+  model from disk.
+
+Unsupported project types stay in the tree with a diagnostic and only expose
+actions that are safe for them; file, reference and package operations are
+rejected with an explanation before any file is changed.
+The panel relies on the `Zed.SolutionService` backend. Development builds look
+for it at `crates/solution/backend/build/publish/Zed.SolutionService.dll` (build
+it with `script/publish-solution-backend`); `ZED_SOLUTION_BACKEND` can point at
+another copy. The published backend is framework-dependent and needs a .NET SDK
+that can load the solution.
 
 ## See Also
 

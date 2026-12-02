@@ -15,6 +15,7 @@ public sealed class SolutionBackend : IAsyncDisposable
     private readonly object _gate = new();
     private readonly NuGetService _nuget = new();
     private readonly SolutionLoader _loader = new();
+    private readonly SolutionEditor _editor = new();
     private long _generation;
     private SolutionSnapshot? _snapshot;
     private CancellationTokenSource? _loadCancellation;
@@ -128,9 +129,16 @@ public sealed class SolutionBackend : IAsyncDisposable
             throw RpcException.NotFound("The restore target does not exist.");
         }
 
+        var arguments = new List<string> { "restore", target };
+        foreach (var source in OptionalStrings(parameters, "sources"))
+        {
+            arguments.Add("--source");
+            arguments.Add(source);
+        }
+
         var result = await ProcessRunner.RunAsync(
             "dotnet",
-            ["restore", target],
+            arguments,
             Path.GetDirectoryName(target),
             TimeSpan.FromMinutes(10),
             cancellationToken).ConfigureAwait(false);
@@ -176,23 +184,46 @@ public sealed class SolutionBackend : IAsyncDisposable
         return JsonSerializer.SerializeToNode(result, SolutionJson.Options);
     }
 
-    private Task<JsonNode?> ValidateOperationAsync(JsonElement parameters, CancellationToken cancellationToken)
+    private Task<JsonNode?> ValidateOperationAsync(
+        JsonElement parameters,
+        CancellationToken cancellationToken)
     {
-        _ = parameters;
-        _ = cancellationToken;
-        throw new RpcException(
-            ErrorCodes.OperationRejected,
-            "Operation validation is not supported by this backend version.");
+        cancellationToken.ThrowIfCancellationRequested();
+        SolutionSnapshot snapshot;
+        lock (_gate)
+        {
+            snapshot = _snapshot ?? throw RpcException.NotFound("No solution is loaded.");
+        }
+
+        OperationValidator.Validate(snapshot, parameters);
+        return Task.FromResult<JsonNode?>(new JsonObject { ["valid"] = true });
     }
 
-    private Task<JsonNode?> ApplyOperationAsync(JsonElement parameters, CancellationToken cancellationToken)
+    private async Task<JsonNode?> ApplyOperationAsync(
+        JsonElement parameters,
+        CancellationToken cancellationToken)
     {
-        _ = parameters;
-        _ = cancellationToken;
-        throw new RpcException(
-            ErrorCodes.OperationRejected,
-            "Applying operations is not supported by this backend version.");
+        SolutionSnapshot snapshot;
+        lock (_gate)
+        {
+            snapshot = _snapshot ?? throw RpcException.NotFound("No solution is loaded.");
+        }
+
+        OperationValidator.Validate(snapshot, parameters);
+        return await _editor
+            .ApplyAsync(snapshot.SolutionPath, parameters, cancellationToken)
+            .ConfigureAwait(false);
     }
+
+    private static IReadOnlyList<string> OptionalStrings(JsonElement parameters, string name) =>
+        parameters.ValueKind == JsonValueKind.Object
+            && parameters.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.Array
+            ? value.EnumerateArray()
+                .Where(item => item.ValueKind == JsonValueKind.String)
+                .Select(item => item.GetString()!)
+                .ToList()
+            : [];
 
     private static string RequireString(JsonElement parameters, string name)
     {

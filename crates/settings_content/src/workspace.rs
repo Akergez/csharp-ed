@@ -818,6 +818,40 @@ pub struct ProjectPanelAutoOpenSettings {
 
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct SolutionExplorerSettingsContent {
+    /// Whether to show the Solution Explorer button in the status bar.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Customize the default width (in pixels) taken by the Solution Explorer.
+    ///
+    /// Default: 300
+    pub default_width: Option<crate::PixelSetting>,
+    /// The position of the Solution Explorer.
+    ///
+    /// Default: right
+    pub dock: Option<DockSide>,
+    /// Whether the Solution Explorer should open on startup.
+    ///
+    /// Default: false
+    pub starts_open: Option<bool>,
+    /// Whether to reveal the active document automatically when the solution
+    /// model changes.
+    ///
+    /// Default: true
+    pub auto_reveal_entries: Option<bool>,
+    /// Whether to mark projects that failed to load or contain diagnostics.
+    ///
+    /// Default: true
+    pub show_error_diagnostics: Option<bool>,
+    /// Whether to show restore progress and status.
+    ///
+    /// Default: true
+    pub show_restore_status: Option<bool>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct ProjectPanelSettingsContent {
     /// Whether to show the project panel button in the status bar.
     ///

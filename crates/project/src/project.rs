@@ -3970,6 +3970,8 @@ impl Project {
             LspStoreEvent::WorkspaceEditApplied(transaction) => {
                 cx.emit(Event::WorkspaceEditApplied(transaction.clone()))
             }
+            LspStoreEvent::RoslynProjectInitialized { .. }
+            | LspStoreEvent::RoslynProjectNeedsRestore { .. } => {}
         }
     }
 

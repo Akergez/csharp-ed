@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 using Microsoft.Build.Evaluation;
 using Microsoft.VisualStudio.SolutionPersistence;
 using Microsoft.VisualStudio.SolutionPersistence.Model;
@@ -14,6 +16,8 @@ namespace Zed.SolutionService.Solutions;
 public sealed class SolutionLoader
 {
     private const string CSharpProjectExtension = ".csproj";
+
+    private readonly ConcurrentDictionary<string, NodeBuilder> projectCache = new(StringComparer.Ordinal);
 
     private static readonly string[] FileKinds = ["Compile", "Content", "None", "EmbeddedResource"];
 
@@ -81,18 +85,42 @@ public sealed class SolutionLoader
 
         var projectNodes = new Dictionary<string, NodeBuilder>(StringComparer.Ordinal);
         var fingerprintInputs = new List<string> { solutionPath };
+        var activeCacheKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in projectEntries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             fingerprintInputs.Add(entry.AbsolutePath);
 
-            var projectNode = LoadProjectNode(entry, canonicalToProject, workspace, configuration, platform, cancellationToken);
+            var projectFingerprint = SolutionIds.Fingerprint([entry.AbsolutePath]);
+            var cacheKey = string.Join(
+                '|',
+                entry.ProjectId,
+                configuration,
+                platform,
+                projectFingerprint);
+            activeCacheKeys.Add(cacheKey);
+
+            if (!projectCache.TryGetValue(cacheKey, out var projectNode))
+            {
+                projectNode = LoadProjectNode(entry, canonicalToProject, workspace, configuration, platform, cancellationToken);
+                projectNode.Fingerprint = projectFingerprint;
+                projectCache[cacheKey] = projectNode;
+            }
+
             projectNodes[entry.ProjectId] = projectNode;
 
             if (entry.SolutionFolderPath is { Length: > 0 } folderPath
                 && solutionFolderBuilders.TryGetValue(folderPath, out var folder))
             {
                 folder.Children.Add(projectNode);
+            }
+        }
+
+        foreach (var cacheKey in projectCache.Keys)
+        {
+            if (!activeCacheKeys.Contains(cacheKey))
+            {
+                projectCache.TryRemove(cacheKey, out _);
             }
         }
 
@@ -213,6 +241,7 @@ public sealed class SolutionLoader
                 "addFolder",
                 "addProjectReference",
                 "addPackage",
+                "update",
                 "setStartup",
             ],
         };
@@ -592,6 +621,8 @@ internal sealed class NodeBuilder
 
     public string? TargetId { get; init; }
 
+    public string? Fingerprint { get; set; }
+
     public string? DeclaredVersion { get; init; }
 
     public string? ResolvedVersion { get; set; }
@@ -621,6 +652,7 @@ internal sealed class NodeBuilder
         PhysicalPath = PhysicalPath,
         ProjectId = ProjectId,
         TargetId = TargetId,
+        Fingerprint = Fingerprint,
         DeclaredVersion = DeclaredVersion,
         ResolvedVersion = ResolvedVersion,
         TargetFramework = TargetFrameworks.Count == 1 ? TargetFrameworks[0] : null,

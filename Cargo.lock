@@ -17198,6 +17198,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "solution"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "async-io",
+ "async-process",
+ "futures 0.3.34",
+ "gpui",
+ "hex",
+ "log",
+ "lsp",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "sha2 0.10.9",
+ "smol",
+ "util",
+]
+
+[[package]]
+name = "solution_explorer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "gpui",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "solution",
+ "task",
+ "terminal_view",
+ "theme",
+ "theme_settings",
+ "ui",
+ "ui_input",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "spdx"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -22879,6 +22924,7 @@ dependencies = [
  "smol",
  "snippet_provider",
  "snippets_ui",
+ "solution_explorer",
  "svg_preview",
  "sysinfo 0.39.6",
  "system_specs",

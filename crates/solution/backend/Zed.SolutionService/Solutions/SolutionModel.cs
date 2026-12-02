@@ -66,6 +66,12 @@ public sealed class SolutionNode
     /// <summary>Stable id of the referenced project for project references.</summary>
     public string? TargetId { get; init; }
 
+    /// <summary>
+    /// Hash of the project file a project node was built from. Unchanged
+    /// projects can be reused across reloads and reported to the UI as such.
+    /// </summary>
+    public string? Fingerprint { get; init; }
+
     public string? DeclaredVersion { get; init; }
 
     public string? ResolvedVersion { get; init; }

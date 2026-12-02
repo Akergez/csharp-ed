@@ -21,6 +21,7 @@ mod inlay_hints;
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
+pub mod roslyn_ext;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
 pub mod vue_language_server_ext;
@@ -1402,6 +1403,7 @@ impl LocalLspStore {
         vue_language_server_ext::register_requests(lsp_store.clone(), language_server);
         json_language_server_ext::register_requests(lsp_store.clone(), language_server);
         rust_analyzer_ext::register_notifications(lsp_store.clone(), language_server);
+        roslyn_ext::register_notifications(lsp_store.clone(), language_server);
         clangd_ext::register_notifications(lsp_store, language_server, adapter);
     }
 
@@ -4759,6 +4761,15 @@ pub enum LspStoreEvent {
         most_recent_edit: clock::Lamport,
     },
     WorkspaceEditApplied(ProjectTransaction),
+    RoslynProjectInitialized {
+        language_server_id: LanguageServerId,
+        language_server_name: LanguageServerName,
+    },
+    RoslynProjectNeedsRestore {
+        language_server_id: LanguageServerId,
+        language_server_name: LanguageServerName,
+        params: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4912,6 +4923,20 @@ impl LspStore {
             LspStoreMode::Local(local_lsp_store) => Some(local_lsp_store),
             _ => None,
         }
+    }
+
+    /// Returns the running Roslyn server attached to `worktree_id`, if any.
+    ///
+    /// This is a read-only selector: it does not start a server and does not
+    /// expose the rest of the store's server table.
+    pub fn roslyn_server_for_worktree(
+        &self,
+        worktree_id: WorktreeId,
+    ) -> Option<Arc<LanguageServer>> {
+        self.as_local()?
+            .language_servers_for_worktree(worktree_id)
+            .find(|server| roslyn_ext::is_roslyn(server))
+            .cloned()
     }
 
     pub fn upstream_client(&self) -> Option<(AnyProtoClient, u64)> {

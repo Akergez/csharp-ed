@@ -87,6 +87,12 @@ pub struct SendText(String);
 #[action(namespace = terminal)]
 pub struct SendKeystroke(String);
 
+impl SendKeystroke {
+    pub fn new(keystroke: impl Into<String>) -> Self {
+        Self(keystroke.into())
+    }
+}
+
 actions!(
     terminal,
     [

@@ -244,4 +244,111 @@ public sealed class SolutionLoaderTests
             unsupported.Diagnostics,
             diagnostic => diagnostic.Severity == "warning" && diagnostic.Message.Contains("not supported"));
     }
+    [Fact]
+    public async Task ProjectFingerprintsTrackOnlyChangedProjectFiles()
+    {
+        var sourceDirectory = Path.Combine(FixturesDirectory(), "BasicSolution");
+        var temporaryRoot = Path.Combine(
+            Path.GetTempPath(),
+            "zed-solution-tests",
+            Guid.NewGuid().ToString("N"));
+        var temporaryDirectory = Path.Combine(temporaryRoot, "BasicSolution");
+        try
+        {
+            CopyFixtureDirectory(sourceDirectory, temporaryDirectory);
+            WriteAssetsFixture(temporaryDirectory);
+            var solutionPath = Path.Combine(temporaryDirectory, "BasicSolution.sln");
+            var loader = new SolutionLoader();
+
+            var first = await loader.LoadAsync(solutionPath, generation: 1, CancellationToken.None);
+            var second = await loader.LoadAsync(solutionPath, generation: 2, CancellationToken.None);
+
+            var firstApp = FindProject(first, "App").Fingerprint;
+            Assert.NotNull(firstApp);
+            Assert.Equal(firstApp, FindProject(second, "App").Fingerprint);
+            Assert.Equal(FindProject(first, "Lib").Fingerprint, FindProject(second, "Lib").Fingerprint);
+
+            var appProjectPath = Path.Combine(temporaryDirectory, "App", "App.csproj");
+            var appProject = await File.ReadAllTextAsync(appProjectPath);
+            appProject = appProject.Replace(
+                "</Project>",
+                """
+                  <PropertyGroup>
+                    <DefineConstants>$(DefineConstants);EXTRA</DefineConstants>
+                  </PropertyGroup>
+                </Project>
+                """,
+                StringComparison.Ordinal);
+            await File.WriteAllTextAsync(appProjectPath, appProject);
+
+            var third = await loader.LoadAsync(solutionPath, generation: 3, CancellationToken.None);
+            Assert.NotEqual(firstApp, FindProject(third, "App").Fingerprint);
+            Assert.Equal(
+                FindProject(second, "Lib").Fingerprint,
+                FindProject(third, "Lib").Fingerprint);
+        }
+        finally
+        {
+            if (Directory.Exists(temporaryRoot))
+            {
+                Directory.Delete(temporaryRoot, recursive: true);
+            }
+        }
+    }
+    [Fact]
+    public async Task ExternallyAddedProjectIsVisibleAfterReload()
+    {
+        var sourceDirectory = Path.Combine(FixturesDirectory(), "BasicSolution");
+        var temporaryRoot = Path.Combine(
+            Path.GetTempPath(),
+            "zed-solution-tests",
+            Guid.NewGuid().ToString("N"));
+        var temporaryDirectory = Path.Combine(temporaryRoot, "BasicSolution");
+        try
+        {
+            CopyFixtureDirectory(sourceDirectory, temporaryDirectory);
+            WriteAssetsFixture(temporaryDirectory);
+            var solutionPath = Path.Combine(temporaryDirectory, "BasicSolution.sln");
+            var loader = new SolutionLoader();
+            var before = await loader.LoadAsync(solutionPath, generation: 1, CancellationToken.None);
+            Assert.DoesNotContain(Flatten(before), node => node.Name == "Added");
+
+            var addedDirectory = Path.Combine(temporaryDirectory, "Added");
+            Directory.CreateDirectory(addedDirectory);
+            await File.WriteAllTextAsync(
+                Path.Combine(addedDirectory, "Added.csproj"),
+                """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                  </PropertyGroup>
+                </Project>
+                """);
+            await File.WriteAllTextAsync(
+                Path.Combine(addedDirectory, "Class1.cs"),
+                "public class Class1 { }");
+
+            using var process = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "dotnet",
+                    ArgumentList = { "sln", solutionPath, "add", Path.Combine(addedDirectory, "Added.csproj") },
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                })!;
+            await process.WaitForExitAsync();
+            Assert.True(process.ExitCode == 0, await process.StandardError.ReadToEndAsync());
+
+            var after = await loader.LoadAsync(solutionPath, generation: 2, CancellationToken.None);
+            var added = FindProject(after, "Added");
+            Assert.NotNull(added.Fingerprint);
+        }
+        finally
+        {
+            if (Directory.Exists(temporaryRoot))
+            {
+                Directory.Delete(temporaryRoot, recursive: true);
+            }
+        }
+    }
 }

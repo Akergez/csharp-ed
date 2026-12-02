@@ -879,6 +879,22 @@
   // Whether to resize all the panels in a dock when resizing the dock.
   // Can be a combination of "left", "right" and "bottom".
   "resize_all_panels_in_dock": ["left"],
+  "solution_explorer": {
+    // Whether to show the Solution Explorer button in the status bar
+    "button": true,
+    // Default width of the Solution Explorer.
+    "default_width": 300,
+    // Where to dock the Solution Explorer. Can be 'left' or 'right'.
+    "dock": "right",
+    // Whether the Solution Explorer should open on startup.
+    "starts_open": false,
+    // Whether to reveal the active document automatically when the model changes.
+    "auto_reveal_entries": true,
+    // Whether to mark projects that failed to load or contain diagnostics.
+    "show_error_diagnostics": true,
+    // Whether to show restore progress and status.
+    "show_restore_status": true
+  },
   "project_panel": {
     // Whether to show the project panel button in the status bar
     "button": true,

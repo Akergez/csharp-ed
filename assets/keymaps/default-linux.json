@@ -708,6 +708,7 @@
       "ctrl-shift-p": "command_palette::Toggle",
       "ctrl-shift-m": "diagnostics::Deploy",
       "ctrl-shift-e": "project_panel::ToggleFocus",
+      "ctrl-shift-alt-e": "solution_explorer::ToggleFocus",
       "ctrl-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-d": "debug_panel::ToggleFocus",
@@ -1734,5 +1735,16 @@
       "ctrl-shift-end": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
       "escape": "tabular_data::ClearSelection",
     },
+  },
+  {
+    "context": "SolutionExplorer",
+    "bindings": {
+      "up": "solution_explorer::SelectPrevious",
+      "down": "solution_explorer::SelectNext",
+      "left": "solution_explorer::CollapseSelectedEntry",
+      "right": "solution_explorer::ExpandSelectedEntry",
+      "enter": "solution_explorer::OpenSelectedEntry",
+      "alt-r": "solution_explorer::RevealActiveFile"
+    }
   },
 ]
