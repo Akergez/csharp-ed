@@ -20,10 +20,8 @@ use solution::{
     SolutionCandidate, SolutionNode, SolutionSelection, SolutionSnapshot, SolutionState,
     SolutionStore, SolutionStoreEvent, auto_select, default_backend_dll, discover_solutions,
 };
-use task::{
-    BuildTaskDefinition, DebugScenario, SharedTaskContext, TaskContext, TaskTemplate,
-};
-use terminal_view::SendKeystroke;
+use task::{BuildTaskDefinition, DebugScenario, SharedTaskContext, TaskContext, TaskTemplate};
+use terminal_view::terminal_panel::KillActiveTask;
 use ui::{Button, Icon, IconName, Label, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
@@ -162,11 +160,28 @@ struct Form {
 
 #[derive(Clone, PartialEq, Eq)]
 enum FormAction {
-    CreateProject { template: String },
+    CreateProject {
+        template: String,
+    },
     AddProject,
-    RenameProject { project_path: String, project_id: NodeId },
-    CreateSolutionFolder,
-    RenameSolutionFolder { logical_path: String },
+    RenameProject {
+        project_path: String,
+        project_id: NodeId,
+    },
+    CreateSolutionFolder {
+        parent: Option<String>,
+    },
+    RenameConfiguration,
+    RenamePlatform,
+    AddSolutionItem {
+        logical_path: String,
+    },
+    RemoveSolutionItem {
+        logical_path: String,
+    },
+    RenameSolutionFolder {
+        logical_path: String,
+    },
     CreateFile {
         parent_path: PathBuf,
         project_path: String,
@@ -182,8 +197,14 @@ enum FormAction {
         source_project: String,
         project_id: NodeId,
     },
-    AddProjectReference { project_id: NodeId, project_path: String },
-    AddPackage { project_id: NodeId, project_path: String },
+    AddProjectReference {
+        project_id: NodeId,
+        project_path: String,
+    },
+    AddPackage {
+        project_id: NodeId,
+        project_path: String,
+    },
     UpdatePackage {
         project_id: NodeId,
         project_path: String,
@@ -244,8 +265,9 @@ pub struct SolutionExplorer {
     form: Option<Form>,
     context_menu: Option<ContextMenu>,
     active_operation: Option<SharedString>,
-    pending_restore: Option<PathBuf>,
+    pending_restore: Option<(PathBuf, Vec<String>)>,
     last_trashed: Option<(PathBuf, PathBuf, String)>,
+    debug_is_active: bool,
     discovering: bool,
     stale_selection: bool,
     scroll_handle: UniformListScrollHandle,
@@ -303,14 +325,10 @@ impl SolutionExplorer {
                                         this.operation_log.push(SharedString::from(step.clone()));
                                     }
                                     this.active_operation = None;
-                                    let details = store
-                                        .read(cx)
-                                        .last_operation_details()
-                                        .cloned();
+                                    let details = store.read(cx).last_operation_details().cloned();
                                     if let Some(details) = details {
-                                        let path = details
-                                            .get("path")
-                                            .and_then(|value| value.as_str());
+                                        let path =
+                                            details.get("path").and_then(|value| value.as_str());
                                         let trash = details
                                             .get("trashPath")
                                             .and_then(|value| value.as_str());
@@ -329,8 +347,8 @@ impl SolutionExplorer {
                                             ));
                                         }
                                     }
-                                    if let Some(path) = this.pending_restore.take() {
-                                        this.restore_in_background(path, cx);
+                                    if let Some((path, sources)) = this.pending_restore.take() {
+                                        this.restore_in_background(path, sources, cx);
                                     }
                                 }
                                 SolutionStoreEvent::SolutionLoaded
@@ -369,6 +387,7 @@ impl SolutionExplorer {
                     })
                     .detach();
 
+                    store_entity.update(cx, |store, cx| store.start_roslyn(cx));
                     store = Some(store_entity);
                 }
                 None => {
@@ -402,6 +421,7 @@ impl SolutionExplorer {
             active_operation: None,
             pending_restore: None,
             last_trashed: None,
+            debug_is_active: false,
             discovering,
             stale_selection: false,
             scroll_handle: UniformListScrollHandle::new(),
@@ -729,6 +749,71 @@ impl SolutionExplorer {
         self.active_operation = Some(label.into());
     }
 
+    fn dispatch_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        self.mark_active(format!("Applying {}", operation.wire_name()));
+        let result = match operation {
+            Operation::CreateFile {
+                path, project_path, ..
+            } => store.update(cx, |store, cx| {
+                store.create_solution_file(path, false, project_path, None, cx);
+                true
+            }),
+            Operation::CreateFolder {
+                path, project_path, ..
+            } => store.update(cx, |store, cx| {
+                store.create_solution_file(path, true, project_path, None, cx);
+                true
+            }),
+            Operation::RenameNode {
+                from,
+                to,
+                project_path,
+                ..
+            } => {
+                let is_directory = from.is_dir();
+                store.update(cx, |store, cx| {
+                    store.rename_solution_node(from, to, project_path, is_directory, cx);
+                    true
+                })
+            }
+            Operation::MoveNode {
+                from,
+                to,
+                source_project,
+                target_project,
+                logical_path,
+                ..
+            } => store.update(cx, |store, cx| {
+                store.move_solution_node(
+                    from,
+                    to,
+                    source_project,
+                    target_project,
+                    logical_path,
+                    cx,
+                );
+                true
+            }),
+            Operation::DeleteNode {
+                path, project_path, ..
+            } => {
+                let is_directory = path.is_dir();
+                store.update(cx, |store, cx| {
+                    store.delete_solution_node(path, is_directory, project_path, cx);
+                    true
+                })
+            }
+            operation => store.update(cx, |store, cx| store.apply_operation(operation, cx)),
+        };
+        if !result {
+            self.active_operation = None;
+        }
+        cx.notify();
+    }
+
     fn apply_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
         let Some(store) = self.store.clone() else {
             return;
@@ -740,13 +825,18 @@ impl SolutionExplorer {
         cx.notify();
     }
 
-    fn restore_in_background(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn restore_in_background(
+        &mut self,
+        path: PathBuf,
+        sources: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(store) = self.store.clone() else {
             return;
         };
         let backend = store.read(cx).backend();
         cx.spawn(async move |this, cx| {
-            let outcome = backend.restore(Some(path)).await;
+            let outcome = backend.restore_with_sources(Some(path), sources).await;
             let _ = this.update(cx, |this, cx| {
                 match outcome {
                     Ok(outcome) if outcome.success => {
@@ -816,11 +906,14 @@ impl SolutionExplorer {
         let Some(confirmation) = self.confirmation.take() else {
             return;
         };
-        self.apply_operation(confirmation.operation, cx);
+        self.dispatch_operation(confirmation.operation, cx);
     }
 
     fn is_dirty(&self, path: &Path, cx: &App) -> bool {
-        let Some(project_path) = self.project.read(cx).project_path_for_absolute_path(path, cx)
+        let Some(project_path) = self
+            .project
+            .read(cx)
+            .project_path_for_absolute_path(path, cx)
         else {
             return false;
         };
@@ -899,9 +992,28 @@ impl SolutionExplorer {
                     new_name: name,
                 })
             }
-            FormAction::CreateSolutionFolder => Some(Operation::CreateSolutionFolder {
+            FormAction::CreateSolutionFolder { parent } => Some(Operation::CreateSolutionFolder {
+                name: Self::form_text(&form, 0, cx),
+                parent: parent.clone(),
+            }),
+            FormAction::RenameConfiguration => Some(Operation::RenameConfiguration {
+                from: choice,
                 name: Self::form_text(&form, 0, cx),
             }),
+            FormAction::RenamePlatform => Some(Operation::RenamePlatform {
+                from: choice,
+                name: Self::form_text(&form, 0, cx),
+            }),
+            FormAction::AddSolutionItem { logical_path } => Some(Operation::AddSolutionItem {
+                logical_path: logical_path.clone(),
+                item_path: Self::form_text(&form, 0, cx),
+            }),
+            FormAction::RemoveSolutionItem { logical_path } => {
+                Some(Operation::RemoveSolutionItem {
+                    logical_path: logical_path.clone(),
+                    item_path: Self::form_text(&form, 0, cx),
+                })
+            }
             FormAction::RenameSolutionFolder { logical_path } => {
                 Some(Operation::RenameSolutionFolder {
                     logical_path: logical_path.clone(),
@@ -915,10 +1027,7 @@ impl SolutionExplorer {
             } => {
                 let name = Self::form_text(&form, 0, cx);
                 let path = parent_path.join(&name);
-                let parent = self
-                    .selected
-                    .clone()
-                    .unwrap_or_else(|| NodeId::new(""));
+                let parent = self.selected.clone().unwrap_or_else(|| NodeId::new(""));
                 Some(if *is_directory {
                     Operation::CreateFolder {
                         parent,
@@ -1034,7 +1143,12 @@ impl SolutionExplorer {
                     typed_version
                 };
                 let source = Self::form_text(&form, 2, cx);
-                self.pending_restore = Some(PathBuf::from(project_path));
+                let sources = if source.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![source.clone()]
+                };
+                self.pending_restore = Some((PathBuf::from(project_path), sources));
                 Some(Operation::AddPackage {
                     project: project_id.clone(),
                     project_path: project_path.clone(),
@@ -1049,7 +1163,7 @@ impl SolutionExplorer {
                 package,
             } => {
                 let version = Self::form_text(&form, 0, cx);
-                self.pending_restore = Some(PathBuf::from(project_path));
+                self.pending_restore = Some((PathBuf::from(project_path), Vec::new()));
                 Some(Operation::AddPackage {
                     project: project_id.clone(),
                     project_path: project_path.clone(),
@@ -1066,7 +1180,9 @@ impl SolutionExplorer {
                 name: Self::form_text(&form, 0, cx),
                 copy_from: (!choice.is_empty()).then_some(choice),
             }),
-            FormAction::DeleteConfiguration => Some(Operation::DeleteConfiguration { name: choice }),
+            FormAction::DeleteConfiguration => {
+                Some(Operation::DeleteConfiguration { name: choice })
+            }
             FormAction::DeletePlatform => Some(Operation::DeletePlatform { name: choice }),
             FormAction::MoveProject {
                 project_id: _,
@@ -1111,16 +1227,14 @@ impl SolutionExplorer {
                 drop(form);
                 if let Some(store) = self.store.clone() {
                     self.mark_active(format!("Updating {package} in all projects"));
-                    if !store.update(cx, |store, cx| {
-                        store.apply_operation_batch(operations, cx)
-                    }) {
+                    if !store.update(cx, |store, cx| store.apply_operation_batch(operations, cx)) {
                         self.active_operation = None;
                     }
                     self.pending_restore = self.store.as_ref().and_then(|store| {
                         store
                             .read(cx)
                             .selected_solution()
-                            .map(Path::to_path_buf)
+                            .map(|path| (path.to_path_buf(), Vec::new()))
                     });
                 }
                 None
@@ -1142,7 +1256,12 @@ impl SolutionExplorer {
                 project_path,
             } => {
                 if !choice.is_empty() {
-                    self.load_package_versions(choice, project_id.clone(), project_path.clone(), cx);
+                    self.load_package_versions(
+                        choice,
+                        project_id.clone(),
+                        project_path.clone(),
+                        cx,
+                    );
                 }
                 None
             }
@@ -1151,7 +1270,7 @@ impl SolutionExplorer {
                 project_path,
                 package,
             } => {
-                self.pending_restore = Some(PathBuf::from(project_path));
+                self.pending_restore = Some((PathBuf::from(project_path), Vec::new()));
                 Some(Operation::AddPackage {
                     project: project_id.clone(),
                     project_path: project_path.clone(),
@@ -1178,7 +1297,7 @@ impl SolutionExplorer {
         };
 
         if let Some(operation) = operation {
-            self.apply_operation(operation, cx);
+            self.dispatch_operation(operation, cx);
         }
         cx.notify();
     }
@@ -1207,7 +1326,12 @@ impl SolutionExplorer {
             Form {
                 title: "Create project".into(),
                 fields,
-                choices: vec!["classlib".into(), "console".into(), "webapi".into(), "xunit".into()],
+                choices: vec![
+                    "classlib".into(),
+                    "console".into(),
+                    "webapi".into(),
+                    "xunit".into(),
+                ],
                 selected_choice: 1,
                 action: FormAction::CreateProject {
                     template: "console".into(),
@@ -1222,7 +1346,12 @@ impl SolutionExplorer {
         let fields = vec![
             FormField {
                 label: "Project file".into(),
-                input: new_input(window, cx, "Path to a .csproj", &root.join("App/App.csproj").display().to_string()),
+                input: new_input(
+                    window,
+                    cx,
+                    "Path to a .csproj",
+                    &root.join("App/App.csproj").display().to_string(),
+                ),
             },
             FormField {
                 label: "Solution folder".into(),
@@ -1242,6 +1371,10 @@ impl SolutionExplorer {
     }
 
     fn open_new_folder_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self
+            .selected_node(cx)
+            .filter(|node| node.kind == NodeKind::SolutionFolder)
+            .and_then(|node| node.logical_path);
         self.open_form(
             Form {
                 title: "New solution folder".into(),
@@ -1251,7 +1384,7 @@ impl SolutionExplorer {
                 }],
                 choices: Vec::new(),
                 selected_choice: 0,
-                action: FormAction::CreateSolutionFolder,
+                action: FormAction::CreateSolutionFolder { parent },
             },
             cx,
         );
@@ -1298,8 +1431,16 @@ impl SolutionExplorer {
                     input: new_input(
                         window,
                         cx,
-                        if is_directory { "Folder name" } else { "File name" },
-                        if is_directory { "NewFolder" } else { "NewFile.cs" },
+                        if is_directory {
+                            "Folder name"
+                        } else {
+                            "File name"
+                        },
+                        if is_directory {
+                            "NewFolder"
+                        } else {
+                            "NewFile.cs"
+                        },
                     ),
                 }],
                 choices: Vec::new(),
@@ -1331,7 +1472,9 @@ impl SolutionExplorer {
                         }],
                         choices: Vec::new(),
                         selected_choice: 0,
-                        action: FormAction::RenameSolutionFolder { logical_path: logical },
+                        action: FormAction::RenameSolutionFolder {
+                            logical_path: logical,
+                        },
                     },
                     cx,
                 );
@@ -1474,8 +1617,7 @@ impl SolutionExplorer {
                             })
                             .unwrap_or_default();
                         if choices.is_empty() {
-                            this.status_message =
-                                Some("No packages matched the query.".into());
+                            this.status_message = Some("No packages matched the query.".into());
                         } else {
                             this.form = Some(Form {
                                 title: "Choose a package".into(),
@@ -1508,7 +1650,11 @@ impl SolutionExplorer {
         project_path: String,
         cx: &mut Context<Self>,
     ) {
-        let package = choice.split_whitespace().next().unwrap_or(&choice).to_string();
+        let package = choice
+            .split_whitespace()
+            .next()
+            .unwrap_or(&choice)
+            .to_string();
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -1638,6 +1784,81 @@ impl SolutionExplorer {
         );
     }
 
+    fn open_rename_configuration_form(
+        &mut self,
+        is_platform: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        let values = if is_platform {
+            snapshot.platforms.clone()
+        } else {
+            snapshot.configurations.clone()
+        };
+        self.open_form(
+            Form {
+                title: if is_platform {
+                    "Rename platform".into()
+                } else {
+                    "Rename configuration".into()
+                },
+                fields: vec![FormField {
+                    label: "New name".into(),
+                    input: new_input(window, cx, "New name", ""),
+                }],
+                choices: values
+                    .iter()
+                    .map(|value| SharedString::from(value.clone()))
+                    .collect(),
+                selected_choice: 0,
+                action: if is_platform {
+                    FormAction::RenamePlatform
+                } else {
+                    FormAction::RenameConfiguration
+                },
+            },
+            cx,
+        );
+    }
+
+    fn open_solution_item_form(
+        &mut self,
+        logical_path: String,
+        remove: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_form(
+            Form {
+                title: if remove {
+                    "Remove solution item".into()
+                } else {
+                    "Add solution item".into()
+                },
+                fields: vec![FormField {
+                    label: "Item path".into(),
+                    input: new_input(
+                        window,
+                        cx,
+                        "Path relative to the solution",
+                        "docs/README.md",
+                    ),
+                }],
+                choices: Vec::new(),
+                selected_choice: 0,
+                action: if remove {
+                    FormAction::RemoveSolutionItem { logical_path }
+                } else {
+                    FormAction::AddSolutionItem { logical_path }
+                },
+            },
+            cx,
+        );
+    }
+
     fn open_delete_configuration_form(&mut self, is_platform: bool, cx: &mut Context<Self>) {
         let Some(snapshot) = self.snapshot(cx) else {
             return;
@@ -1739,7 +1960,10 @@ impl SolutionExplorer {
                 self.request_confirmation(
                     "Delete solution folder",
                     vec![PathBuf::from(logical.clone())],
-                    Some("Projects and nested folders are removed from the solution, not from disk.".into()),
+                    Some(
+                        "Projects and nested folders are removed from the solution, not from disk."
+                            .into(),
+                    ),
                     Operation::DeleteSolutionFolder {
                         logical_path: logical,
                         force: true,
@@ -1789,8 +2013,7 @@ impl SolutionExplorer {
                     return;
                 };
                 let referenced = snapshot
-                    .projects
-                    .iter()
+                    .all_projects()
                     .find(|candidate| candidate.physical_path.as_ref() == Some(&target))
                     .map(|candidate| candidate.id.clone())
                     .unwrap_or_else(|| NodeId::new(""));
@@ -1845,12 +2068,34 @@ impl SolutionExplorer {
         let mut items: Vec<(SharedString, FormAction)> = Vec::new();
         match node.kind {
             NodeKind::SolutionFolder => {
-                items.push(("New project".into(), FormAction::CreateProject { template: "console".into() }));
-                items.push(("New folder".into(), FormAction::CreateSolutionFolder));
+                items.push((
+                    "New project".into(),
+                    FormAction::CreateProject {
+                        template: "console".into(),
+                    },
+                ));
+                items.push((
+                    "New folder".into(),
+                    FormAction::CreateSolutionFolder {
+                        parent: node.logical_path.clone(),
+                    },
+                ));
                 if let Some(logical) = node.logical_path.clone() {
                     items.push((
                         "Rename".into(),
                         FormAction::RenameSolutionFolder {
+                            logical_path: logical.clone(),
+                        },
+                    ));
+                    items.push((
+                        "Add solution item".into(),
+                        FormAction::AddSolutionItem {
+                            logical_path: logical.clone(),
+                        },
+                    ));
+                    items.push((
+                        "Remove solution item".into(),
+                        FormAction::RemoveSolutionItem {
                             logical_path: logical,
                         },
                     ));
@@ -1945,8 +2190,16 @@ impl SolutionExplorer {
                     }
                 }
                 items.push(("New configuration".into(), FormAction::CreateConfiguration));
+                items.push((
+                    "Rename configuration".into(),
+                    FormAction::RenameConfiguration,
+                ));
                 items.push(("New platform".into(), FormAction::CreatePlatform));
-                items.push(("Delete configuration".into(), FormAction::DeleteConfiguration));
+                items.push(("Rename platform".into(), FormAction::RenamePlatform));
+                items.push((
+                    "Delete configuration".into(),
+                    FormAction::DeleteConfiguration,
+                ));
                 items.push(("Delete platform".into(), FormAction::DeletePlatform));
             }
             NodeKind::PackageReference => {
@@ -2020,7 +2273,12 @@ impl SolutionExplorer {
         cx.notify();
     }
 
-    fn handle_context_action(&mut self, action: FormAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_context_action(
+        &mut self,
+        action: FormAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             FormAction::CreateProject { template } => {
                 self.open_create_project_form(window, cx);
@@ -2028,7 +2286,7 @@ impl SolutionExplorer {
                     form.action = FormAction::CreateProject { template };
                 }
             }
-            FormAction::CreateSolutionFolder => self.open_new_folder_form(window, cx),
+            FormAction::CreateSolutionFolder { .. } => self.open_new_folder_form(window, cx),
             FormAction::NewFile => self.open_file_form(false, window, cx),
             FormAction::NewFolder => self.open_file_form(true, window, cx),
             FormAction::AddProject => self.open_add_project_form(window, cx),
@@ -2049,11 +2307,19 @@ impl SolutionExplorer {
             } => self.open_update_package_form(project_id, project_path, package, window, cx),
             FormAction::CreateConfiguration => self.open_configuration_form(window, cx),
             FormAction::CreatePlatform => self.open_platform_form(window, cx),
+            FormAction::RenameConfiguration => {
+                self.open_rename_configuration_form(false, window, cx)
+            }
+            FormAction::RenamePlatform => self.open_rename_configuration_form(true, window, cx),
+            FormAction::AddSolutionItem { logical_path } => {
+                self.open_solution_item_form(logical_path, false, window, cx)
+            }
+            FormAction::RemoveSolutionItem { logical_path } => {
+                self.open_solution_item_form(logical_path, true, window, cx)
+            }
             FormAction::DeleteConfiguration => self.open_delete_configuration_form(false, cx),
             FormAction::DeletePlatform => self.open_delete_configuration_form(true, cx),
-            FormAction::MoveFile { from, .. } => {
-                self.open_move_file_form(from, window, cx)
-            }
+            FormAction::MoveFile { from, .. } => self.open_move_file_form(from, window, cx),
             FormAction::MoveProject { .. } => self.open_move_project_form(window, cx),
             FormAction::SetStartup(id) => self.set_startup_project(Some(id), cx),
             FormAction::SelectConfiguration => {
@@ -2121,7 +2387,7 @@ impl SolutionExplorer {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let changed = store.update(cx, |store, _| store.set_configuration(configuration));
+        let changed = store.update(cx, |store, cx| store.set_configuration(configuration, cx));
         if changed {
             self.persist_selection(cx);
             cx.notify();
@@ -2132,7 +2398,7 @@ impl SolutionExplorer {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let changed = store.update(cx, |store, _| store.set_platform(platform));
+        let changed = store.update(cx, |store, cx| store.set_platform(platform, cx));
         if changed {
             self.persist_selection(cx);
             cx.notify();
@@ -2150,7 +2416,12 @@ impl SolutionExplorer {
         }
     }
 
-    fn open_select_form(&mut self, action: FormAction, values: Vec<String>, cx: &mut Context<Self>) {
+    fn open_select_form(
+        &mut self,
+        action: FormAction,
+        values: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.form = Some(Form {
             title: "Select target".into(),
             fields: Vec::new(),
@@ -2242,23 +2513,23 @@ impl SolutionExplorer {
         );
     }
 
-    fn open_move_file_form(
-        &mut self,
-        from: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_move_file_form(&mut self, from: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let default = from
             .parent()
-            .map(|parent| parent.join("Moved").join(
-                from.file_name().unwrap_or_default(),
-            ))
+            .map(|parent| {
+                parent
+                    .join("Moved")
+                    .join(from.file_name().unwrap_or_default())
+            })
             .unwrap_or_else(|| from.clone());
         let destination = default.display().to_string();
         let snapshot = self.snapshot(cx);
-        let source_project = snapshot
-            .as_ref()
-            .and_then(|snapshot| self.selected.as_ref().and_then(|id| Self::project_for_node(snapshot, id)).cloned());
+        let source_project = snapshot.as_ref().and_then(|snapshot| {
+            self.selected
+                .as_ref()
+                .and_then(|id| Self::project_for_node(snapshot, id))
+                .cloned()
+        });
         let Some(project) = source_project else {
             return;
         };
@@ -2276,7 +2547,9 @@ impl SolutionExplorer {
                     .solution_folders
                     .iter()
                     .flat_map(SolutionNode::descendants)
-                    .filter(|candidate| candidate.kind == NodeKind::Project && candidate.id != project.id)
+                    .filter(|candidate| {
+                        candidate.kind == NodeKind::Project && candidate.id != project.id
+                    })
                     .chain(
                         snapshot
                             .projects
@@ -2326,8 +2599,7 @@ impl SolutionExplorer {
             );
         for path in &confirmation.paths {
             container = container.child(
-                Label::new(SharedString::from(path.display().to_string()))
-                    .size(LabelSize::XSmall),
+                Label::new(SharedString::from(path.display().to_string())).size(LabelSize::XSmall),
             );
         }
         if let Some(hint) = confirmation.hint {
@@ -2358,15 +2630,11 @@ impl SolutionExplorer {
             return div().into_any_element();
         };
 
-        let mut container = v_flex()
-            .size_full()
-            .p_3()
-            .gap_2()
-            .child(
-                Label::new(form.title.clone())
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            );
+        let mut container = v_flex().size_full().p_3().gap_2().child(
+            Label::new(form.title.clone())
+                .size(LabelSize::Small)
+                .weight(FontWeight::SEMIBOLD),
+        );
 
         for field in &form.fields {
             container = container
@@ -2414,10 +2682,9 @@ impl SolutionExplorer {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("solution-form-apply", "Apply")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_form(window, cx)
-                            })),
+                        Button::new("solution-form-apply", "Apply").on_click(
+                            cx.listener(|this, _, window, cx| this.submit_form(window, cx)),
+                        ),
                     )
                     .child(
                         Button::new("solution-form-cancel", "Cancel")
@@ -2432,15 +2699,11 @@ impl SolutionExplorer {
             return div().into_any_element();
         };
 
-        let mut container = v_flex()
-            .size_full()
-            .p_2()
-            .gap_1()
-            .child(
-                Label::new(menu.title.clone())
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            );
+        let mut container = v_flex().size_full().p_2().gap_1().child(
+            Label::new(menu.title.clone())
+                .size(LabelSize::Small)
+                .weight(FontWeight::SEMIBOLD),
+        );
         for (label, action) in &menu.items {
             let action = action.clone();
             container = container.child(
@@ -2457,19 +2720,17 @@ impl SolutionExplorer {
         }
         container
             .child(
-                Button::new("solution-context-close", "Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                Button::new("solution-context-close", "Cancel").on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.context_menu = None;
                         cx.notify();
-                    })),
+                    },
+                )),
             )
             .into_any_element()
     }
 
-    fn build_settings(
-        &self,
-        cx: &App,
-    ) -> (String, String, Option<String>) {
+    fn build_settings(&self, cx: &App) -> (String, String, Option<String>) {
         let store = self.store.as_ref().map(|store| store.read(cx));
         let selection = store.as_ref().map(|store| store.selection().clone());
         let snapshot = store.as_ref().and_then(|store| store.snapshot());
@@ -2501,7 +2762,7 @@ impl SolutionExplorer {
             .clone()
             .and_then(|id| Self::project_for_node(&snapshot, &id).cloned())
             .or(selected_project)
-            .or_else(|| snapshot.projects.first().cloned())
+            .or_else(|| snapshot.all_projects().next().cloned())
     }
 
     fn spawn_dotnet(
@@ -2527,7 +2788,12 @@ impl SolutionExplorer {
         }))
     }
 
-    fn finish_task(&mut self, label: impl Into<SharedString>, task: Task<Option<anyhow::Result<std::process::ExitStatus>>>, cx: &mut Context<Self>) {
+    fn finish_task(
+        &mut self,
+        label: impl Into<SharedString>,
+        task: Task<Option<anyhow::Result<std::process::ExitStatus>>>,
+        cx: &mut Context<Self>,
+    ) {
         let label = label.into();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -2722,6 +2988,7 @@ impl SolutionExplorer {
             tcp_connection: None,
         };
         self.mark_active(format!("Debug {}", project.name));
+        self.debug_is_active = true;
         let worktree_id = self.worktree_id;
         if let Some(workspace) = self.workspace.upgrade() {
             workspace.update(cx, |workspace, cx| {
@@ -2740,16 +3007,29 @@ impl SolutionExplorer {
     }
 
     fn stop_active_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_operation.is_none() {
+        if self.debug_is_active {
+            self.debug_is_active = false;
+            self.active_operation = None;
+            self.operation_log
+                .push(SharedString::from("Stopping the debug session."));
+            window.dispatch_action(Box::new(debugger_ui::Stop), cx);
+            cx.notify();
+            return;
+        }
+        if self.active_operation.is_none()
+            && !self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.read(cx).operation_in_flight())
+        {
             self.status_message = Some("No solution operation is running.".into());
             cx.notify();
             return;
         }
-        self.operation_log.push(SharedString::from(
-            "Sent Ctrl-C to the focused terminal; use the terminal's stop action if it is not focused.",
-        ));
+        self.operation_log
+            .push(SharedString::from("Stopping the active task."));
         self.active_operation = None;
-        window.dispatch_action(Box::new(SendKeystroke::new("ctrl-c")), cx);
+        window.dispatch_action(Box::new(KillActiveTask), cx);
         cx.notify();
     }
 
@@ -2771,7 +3051,10 @@ impl SolutionExplorer {
         });
 
         if let Some(store) = self.store.clone() {
-            store.update(cx, |store, cx| store.load(cx));
+            store.update(cx, |store, cx| {
+                store.start_roslyn(cx);
+                store.load(cx);
+            });
         }
         cx.notify();
     }
@@ -3184,30 +3467,30 @@ impl Render for SolutionExplorer {
                 .child(
                     Button::new("solution-new-folder", "Folder")
                         .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_new_folder_form(window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_new_folder_form(window, cx)
+                            }),
+                        ),
                 )
                 .child(
                     Button::new("solution-build", "Build")
                         .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.build_startup(window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.build_startup(window, cx)),
+                        ),
                 )
                 .child(
                     Button::new("solution-run", "Run")
                         .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.run_startup(window, cx)
-                        })),
+                        .on_click(cx.listener(|this, _, window, cx| this.run_startup(window, cx))),
                 )
                 .child(
                     Button::new("solution-debug", "Debug")
                         .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.debug_startup(window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.debug_startup(window, cx)),
+                        ),
                 )
                 .child(
                     Button::new("solution-stop", "Stop")
@@ -3239,9 +3522,7 @@ impl Render for SolutionExplorer {
                 this.child(
                     Button::new("solution-undo-delete", "Undo delete")
                         .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.restore_last_trashed(cx)
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.restore_last_trashed(cx))),
                 )
             })
             .when_some(self.active_operation.clone(), |this, operation| {
@@ -3287,7 +3568,7 @@ impl Render for SolutionExplorer {
             SolutionState::Remote => Some(
                 "Remote and SSH workspaces are not supported by this version of Solution Explorer.",
             ),
-            SolutionState::RoslynUnavailable => Some(
+            SolutionState::RoslynUnavailable if self.rows.is_empty() => Some(
                 "Solution Explorer requires the Roslyn language server. Select Roslyn for C# to load the solution model; the current language server is kept as configured.",
             ),
             SolutionState::Discovering => Some("Looking for .sln and .slnx files…"),
@@ -3583,10 +3864,7 @@ mod tests {
         };
         let config = launch_request_config(&target, std::path::Path::new("/repo"));
         assert_eq!(config["request"], "launch");
-        assert_eq!(
-            config["program"],
-            "/repo/App/bin/Debug/net10.0/App.dll"
-        );
+        assert_eq!(config["program"], "/repo/App/bin/Debug/net10.0/App.dll");
         assert_eq!(config["cwd"], "/repo");
         assert_eq!(config["args"], serde_json::json!(["--fixture"]));
     }

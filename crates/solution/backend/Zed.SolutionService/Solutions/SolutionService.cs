@@ -18,6 +18,8 @@ public sealed class SolutionBackend : IAsyncDisposable
     private readonly SolutionEditor _editor = new();
     private long _generation;
     private SolutionSnapshot? _snapshot;
+    private string? _configuration;
+    private string? _platform;
     private CancellationTokenSource? _loadCancellation;
 
     public void RegisterHandlers(JsonRpcServer server)
@@ -54,6 +56,9 @@ public sealed class SolutionBackend : IAsyncDisposable
             solutionPath = RequireString(parameters, "solutionPath");
         }
 
+        var configuration = OptionalString(parameters, "configuration");
+        var platform = OptionalString(parameters, "platform");
+
         CancellationTokenSource loadCancellation;
         long generation;
         lock (_gate)
@@ -67,8 +72,21 @@ public sealed class SolutionBackend : IAsyncDisposable
 
         using (loadCancellation)
         {
+            string? effectiveConfiguration;
+            string? effectivePlatform;
+            lock (_gate)
+            {
+                effectiveConfiguration = configuration ?? _configuration;
+                effectivePlatform = platform ?? _platform;
+            }
+
             var snapshot = await _loader
-                .LoadAsync(solutionPath, generation, loadCancellation.Token)
+                .LoadAsync(
+                    solutionPath,
+                    generation,
+                    effectiveConfiguration,
+                    effectivePlatform,
+                    loadCancellation.Token)
                 .ConfigureAwait(false);
 
             lock (_gate)
@@ -79,6 +97,8 @@ public sealed class SolutionBackend : IAsyncDisposable
                 }
 
                 _snapshot = snapshot;
+                _configuration = configuration ?? _configuration;
+                _platform = platform ?? _platform;
             }
 
             return JsonSerializer.SerializeToNode(snapshot, SolutionJson.Options);

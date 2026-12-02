@@ -8,7 +8,13 @@ public sealed class SolutionLoaderTests
     private static string FixturesDirectory([CallerFilePath] string sourceFile = "") =>
         Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "fixtures"));
 
-    private static async Task<SolutionSnapshot> LoadAsync(string relativePath)
+    private static Task<SolutionSnapshot> LoadAsync(string relativePath) =>
+        LoadAsync(relativePath, configuration: null, platform: null);
+
+    private static async Task<SolutionSnapshot> LoadAsync(
+        string relativePath,
+        string? configuration,
+        string? platform)
     {
         var sourcePath = Path.Combine(FixturesDirectory(), relativePath);
         var sourceDirectory = Path.GetDirectoryName(sourcePath)!;
@@ -30,6 +36,8 @@ public sealed class SolutionLoaderTests
             return await loader.LoadAsync(
                 Path.Combine(temporaryDirectory, solutionFile),
                 generation: 1,
+                configuration,
+                platform,
                 CancellationToken.None);
         }
         finally
@@ -182,6 +190,20 @@ public sealed class SolutionLoaderTests
 
         var ids = Flatten(first).Select(node => node.Id).ToList();
         Assert.Equal(ids.Count, ids.Distinct().Count());
+    }
+
+    [Fact]
+    public async Task LaunchTargetsFollowTheRequestedConfiguration()
+    {
+        var debug = await LoadAsync("BasicSolution/BasicSolution.sln", "Debug", "Any CPU");
+        var release = await LoadAsync("BasicSolution/BasicSolution.sln", "Release", "Any CPU");
+
+        var debugApp = debug.LaunchTargets.First(target => target.ProjectId == FindProject(debug, "App").Id);
+        var releaseApp = release.LaunchTargets.First(target => target.ProjectId == FindProject(release, "App").Id);
+
+        Assert.Contains($"{Path.DirectorySeparatorChar}Debug{Path.DirectorySeparatorChar}", debugApp.OutputPath);
+        Assert.Contains($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}", releaseApp.OutputPath);
+        Assert.NotEqual(debugApp.OutputPath, releaseApp.OutputPath);
     }
 
     [Fact]

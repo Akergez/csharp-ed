@@ -86,7 +86,9 @@ pub struct MutationReport {
 
 impl MutationReport {
     pub fn succeeded(&self) -> bool {
-        self.steps.iter().all(|outcome| outcome == &StepOutcome::Applied)
+        self.steps
+            .iter()
+            .all(|outcome| outcome == &StepOutcome::Applied)
     }
 }
 
@@ -140,7 +142,11 @@ impl MutationQueue {
 
     /// Applies `steps` one at a time. Only one writer runs at a time per queue,
     /// and a failed step triggers a reverse rollback of the applied prefix.
-    pub fn apply(&self, root: &Path, steps: &[MutationStep]) -> Result<MutationReport, MutationError> {
+    pub fn apply(
+        &self,
+        root: &Path,
+        steps: &[MutationStep],
+    ) -> Result<MutationReport, MutationError> {
         if steps.is_empty() {
             return Err(MutationError::NoSteps);
         }
@@ -153,7 +159,10 @@ impl MutationQueue {
             }
         }
 
-        let _writer = self.writer.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let backup_directory = self.backup_directory();
         let backups = self.backup(steps, &backup_directory);
 
@@ -189,16 +198,18 @@ impl MutationQueue {
 
     fn apply_step(&self, step: &MutationStep) -> io::Result<()> {
         match step {
-            MutationStep::WriteFile { path, contents } => {
-                self.fs.atomic_write(path, contents)
-            }
+            MutationStep::WriteFile { path, contents } => self.fs.atomic_write(path, contents),
             MutationStep::CreateDirectory { path } => self.fs.create_dir_all(path),
             MutationStep::Remove { path } => self.fs.remove(path),
             MutationStep::Rename { from, to } => self.fs.rename(from, to),
         }
     }
 
-    fn backup(&self, steps: &[MutationStep], backup_directory: &Path) -> Vec<Vec<(PathBuf, Backup)>> {
+    fn backup(
+        &self,
+        steps: &[MutationStep],
+        backup_directory: &Path,
+    ) -> Vec<Vec<(PathBuf, Backup)>> {
         let mut backups = Vec::with_capacity(steps.len());
         let mut counter = 0u64;
 
@@ -528,7 +539,10 @@ mod tests {
         fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
             let contents = self.files.lock().unwrap().get(from).cloned();
             if let Some(contents) = contents {
-                self.files.lock().unwrap().insert(to.to_path_buf(), contents);
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(to.to_path_buf(), contents);
                 return Ok(());
             }
             self.directories
@@ -670,8 +684,9 @@ mod tests {
         assert_eq!(
             report.steps[0],
             StepOutcome::Failed {
-                message: "rename /repo/App/App.csproj to /repo/App/App2.csproj: injected rename failure"
-                    .to_string()
+                message:
+                    "rename /repo/App/App.csproj to /repo/App/App2.csproj: injected rename failure"
+                        .to_string()
             }
         );
         assert_eq!(report.steps[1], StepOutcome::NotApplied);

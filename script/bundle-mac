@@ -130,6 +130,16 @@ mv Cargo.toml.backup Cargo.toml
 popd
 echo "Bundled ${app_path}"
 
+# Roslyn solution backend. Keep it in Resources so the app bundle can find it
+# through current_exe()/../Resources/solution-backend.
+backend_dir="${app_path}/Contents/Resources/solution-backend"
+"${DOTNET:-dotnet}" --version >/dev/null 2>&1 || {
+    echo "The .NET SDK is required to package the C# solution backend." >&2
+    exit 1
+}
+./script/publish-solution-backend "${backend_dir}"
+rm -f "${backend_dir}"/*.zip
+
 # DocumentTypes.plist references CFBundleTypeIconFile "Document", so the bundle must contain Document.icns.
 # We use the app icon as a placeholder document icon for now.
 document_icon_source="crates/zed/resources/Document.icns"

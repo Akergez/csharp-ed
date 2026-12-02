@@ -40,6 +40,10 @@ public static class OperationValidator
             ["addPackage"] = "update",
             ["removePackage"] = "update",
             ["restoreFile"] = "addFile",
+            ["addInclude"] = null,
+            ["removeInclude"] = null,
+            ["renameInclude"] = null,
+            ["moveInclude"] = null,
         };
 
     public static void Validate(

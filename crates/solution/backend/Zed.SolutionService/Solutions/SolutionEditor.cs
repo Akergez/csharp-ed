@@ -57,6 +57,10 @@ public sealed class SolutionEditor
                 solutionPath,
                 parameters,
                 cancellationToken).ConfigureAwait(false),
+            "addInclude" => AddInclude(model, parameters),
+            "removeInclude" => RemoveInclude(model, parameters),
+            "renameInclude" => RenameInclude(model, parameters),
+            "moveInclude" => MoveInclude(model, parameters),
             "createFile" => CreateFile(model, solutionPath, parameters),
             "rename" => RenameFile(model, solutionPath, parameters),
             "delete" => DeleteFile(model, solutionPath, parameters),
@@ -92,7 +96,9 @@ public sealed class SolutionEditor
     private static JsonObject CreateSolutionFolder(SolutionModel model, JsonElement parameters)
     {
         var name = RequireString(parameters, "name");
-        var folderPath = NormalizeFolderPath(name);
+        var parent = OptionalString(parameters, "parent");
+        var fullName = string.IsNullOrEmpty(parent) ? name : $"{parent.Trim('/')}/{name}";
+        var folderPath = NormalizeFolderPath(fullName);
         if (model.FindFolder(folderPath) is not null)
         {
             throw new RpcException(
@@ -483,6 +489,70 @@ public sealed class SolutionEditor
     {
         var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         return string.Join("\n", lines.Take(10));
+    }
+
+    private static JsonObject AddInclude(SolutionModel model, JsonElement parameters)
+    {
+        var projectPath = RequirePath(parameters, "projectPath");
+        var path = RequirePath(parameters, "path");
+        ProjectFileEditor.EnsureIncluded(
+            projectPath,
+            path,
+            OptionalString(parameters, "logicalPath"));
+        return new JsonObject
+        {
+            ["projectPath"] = projectPath,
+            ["path"] = path,
+            ["steps"] = Steps($"included {path} in {Path.GetFileName(projectPath)}"),
+        };
+    }
+
+    private static JsonObject RemoveInclude(SolutionModel model, JsonElement parameters)
+    {
+        var projectPath = RequirePath(parameters, "projectPath");
+        var path = RequirePath(parameters, "path");
+        ProjectFileEditor.RemoveIncluded(projectPath, path);
+        return new JsonObject
+        {
+            ["projectPath"] = projectPath,
+            ["path"] = path,
+            ["steps"] = Steps($"removed {path} from {Path.GetFileName(projectPath)}"),
+        };
+    }
+
+    private static JsonObject RenameInclude(SolutionModel model, JsonElement parameters)
+    {
+        var projectPath = RequirePath(parameters, "projectPath");
+        var from = RequirePath(parameters, "from");
+        var to = RequirePath(parameters, "to");
+        var isDirectory = OptionalBool(parameters, "isDirectory");
+        ProjectFileEditor.RenameIncluded(projectPath, from, to, isDirectory);
+        return new JsonObject
+        {
+            ["projectPath"] = projectPath,
+            ["path"] = to,
+            ["previousPath"] = from,
+            ["steps"] = Steps($"renamed {from} to {to} in {Path.GetFileName(projectPath)}"),
+        };
+    }
+
+    private static JsonObject MoveInclude(SolutionModel model, JsonElement parameters)
+    {
+        var sourceProject = RequirePath(parameters, "sourceProjectPath");
+        var targetProject = RequirePath(parameters, "targetProjectPath");
+        var from = RequirePath(parameters, "from");
+        var to = RequirePath(parameters, "to");
+        ProjectFileEditor.RemoveIncluded(sourceProject, from);
+        ProjectFileEditor.EnsureIncluded(
+            targetProject,
+            to,
+            OptionalString(parameters, "logicalPath"));
+        return new JsonObject
+        {
+            ["path"] = to,
+            ["previousPath"] = from,
+            ["steps"] = Steps($"moved {from} to {to} between projects"),
+        };
     }
 
     private static JsonObject CreateFile(

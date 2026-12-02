@@ -242,6 +242,17 @@ chmod +x "${zed_dir}/share/applications/$APP_ID.desktop"
 # Copy generated licenses so they'll end up in archive too
 cp "assets/licenses.md" "${zed_dir}/licenses.md"
 
+# Roslyn solution backend. It is framework-dependent and launched as
+# `dotnet exec Zed.SolutionService.dll`; packaging it next to the editor is what
+# makes Solution Explorer work without a manual publish step.
+backend_dir="${zed_dir}/libexec/solution-backend"
+"${DOTNET:-dotnet}" --version >/dev/null 2>&1 || {
+    echo "The .NET SDK is required to package the C# solution backend." >&2
+    exit 1
+}
+./script/publish-solution-backend "${backend_dir}"
+rm -f "${backend_dir}"/*.zip
+
 # Create archive out of everything that's in the temp directory
 arch=$(uname -m)
 archive="zed-linux-${arch}.tar.gz"

@@ -666,4 +666,59 @@ public sealed class SolutionEditorTests
             Directory.Delete(Path.GetDirectoryName(Path.GetDirectoryName(solutionPath))!, recursive: true);
         }
     }
+    [Fact]
+    public async Task IncludeOnlyOperationsMatchTheWorktreeFileLifecycle()
+    {
+        var solutionPath = CopyFixture("BasicSolution.sln");
+        try
+        {
+            var directory = Path.GetDirectoryName(solutionPath)!;
+            var legacyDirectory = Path.Combine(directory, "Legacy");
+            Directory.CreateDirectory(legacyDirectory);
+            var legacyProject = Path.Combine(legacyDirectory, "Legacy.csproj");
+            await File.WriteAllTextAsync(
+                legacyProject,
+                """
+                <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+                  <ItemGroup />
+                </Project>
+                """);
+            var file = Path.Combine(legacyDirectory, "Added.cs");
+            await File.WriteAllTextAsync(file, string.Empty);
+
+            await ApplyAsync(solutionPath, new JsonObject
+            {
+                ["operation"] = "addInclude",
+                ["projectPath"] = legacyProject,
+                ["path"] = file,
+            });
+            var contents = await File.ReadAllTextAsync(legacyProject);
+            Assert.Contains("Added.cs", contents);
+
+            var renamed = Path.Combine(legacyDirectory, "Renamed.cs");
+            File.Move(file, renamed);
+            await ApplyAsync(solutionPath, new JsonObject
+            {
+                ["operation"] = "renameInclude",
+                ["projectPath"] = legacyProject,
+                ["from"] = file,
+                ["to"] = renamed,
+            });
+            contents = await File.ReadAllTextAsync(legacyProject);
+            Assert.Contains("Renamed.cs", contents);
+            Assert.DoesNotContain("Added.cs", contents);
+
+            await ApplyAsync(solutionPath, new JsonObject
+            {
+                ["operation"] = "removeInclude",
+                ["projectPath"] = legacyProject,
+                ["path"] = renamed,
+            });
+            Assert.DoesNotContain("Renamed.cs", await File.ReadAllTextAsync(legacyProject));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(Path.GetDirectoryName(solutionPath))!, recursive: true);
+        }
+    }
 }

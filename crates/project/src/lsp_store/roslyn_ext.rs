@@ -5,7 +5,7 @@
 //! needs from it lives here so that `project` does not depend on `solution` and
 //! so that a protocol change is a change to one module.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,25 +33,39 @@ pub fn is_roslyn(server: &LanguageServer) -> bool {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SolutionOpenParams {
-    pub solution: Uri,
+    /// Roslyn expects the path to the solution, not a URI.
+    pub solution: String,
 }
 
-struct SolutionOpen;
+pub struct SolutionOpen;
 
-impl lsp::request::Request for SolutionOpen {
+impl lsp::notification::Notification for SolutionOpen {
     type Params = SolutionOpenParams;
-
-    type Result = ();
 
     const METHOD: &'static str = "solution/open";
 }
 
-struct RoslynRestore;
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreParams {
+    pub project_file_paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+pub struct RoslynRestore;
 
 impl lsp::request::Request for RoslynRestore {
-    type Params = Value;
+    type Params = RestoreParams;
 
-    type Result = ();
+    type Result = RestoreResult;
 
     const METHOD: &'static str = "workspace/_roslyn_restore";
 }
@@ -151,34 +165,41 @@ pub fn register_notifications(lsp_store: WeakEntity<LspStore>, language_server: 
 pub fn open_solution(
     language_server: Arc<LanguageServer>,
     solution_path: &Path,
-    cx: &AsyncApp,
+    _cx: &AsyncApp,
 ) -> Task<Result<()>> {
-    let solution = Uri::from_file_path(solution_path).map_err(|_| {
-        anyhow::anyhow!(
-            "solution path {} cannot be represented as a file URI",
-            solution_path.display()
-        )
-    });
-
-    cx.spawn(async move |_| {
-        let solution = solution?;
-        language_server
-            .request::<SolutionOpen>(SolutionOpenParams { solution }, SOLUTION_REQUEST_TIMEOUT)
-            .await
-            .into_response()
-            .context("Roslyn rejected solution/open")?;
-        Ok(())
-    })
+    let params = SolutionOpenParams {
+        solution: solution_path.to_string_lossy().into_owned(),
+    };
+    let result = language_server
+        .notify::<SolutionOpen>(params)
+        .context("Roslyn rejected solution/open");
+    Task::ready(result)
 }
 
-/// Asks Roslyn to restore the opened solution.
-pub fn restore(language_server: Arc<LanguageServer>, cx: &AsyncApp) -> Task<Result<()>> {
+/// Asks Roslyn to restore the projects that Roslyn reported as needing it.
+pub fn restore(
+    language_server: Arc<LanguageServer>,
+    project_file_paths: &[PathBuf],
+    cx: &AsyncApp,
+) -> Task<Result<()>> {
+    let params = RestoreParams {
+        project_file_paths: project_file_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+    };
     cx.spawn(async move |_| {
-        language_server
-            .request::<RoslynRestore>(Value::Object(Default::default()), SOLUTION_REQUEST_TIMEOUT)
+        let result = language_server
+            .request::<RoslynRestore>(params, SOLUTION_REQUEST_TIMEOUT)
             .await
             .into_response()
             .context("Roslyn rejected workspace/_roslyn_restore")?;
+        if !result.success {
+            anyhow::bail!(
+                "Roslyn could not restore the solution: {}",
+                result.message.unwrap_or_else(|| "no details".to_string())
+            );
+        }
         Ok(())
     })
 }
@@ -200,7 +221,7 @@ mod tests {
     #[test]
     fn request_methods_match_the_roslyn_protocol() {
         assert_eq!(
-            <SolutionOpen as lsp::request::Request>::METHOD,
+            <SolutionOpen as lsp::notification::Notification>::METHOD,
             "solution/open"
         );
         assert_eq!(
@@ -219,9 +240,31 @@ mod tests {
 
     #[test]
     fn solution_open_params_serialize_the_solution_uri() {
-        let uri = Uri::from_file_path("/repo/App.sln").unwrap();
-        let value = serde_json::to_value(SolutionOpenParams { solution: uri }).unwrap();
-        assert_eq!(value["solution"], "file:///repo/App.sln");
+        let value = serde_json::to_value(SolutionOpenParams {
+            solution: "/repo/App.sln".to_string(),
+        })
+        .unwrap();
+        assert_eq!(value["solution"], "/repo/App.sln");
+    }
+
+    #[test]
+    fn restore_params_carry_project_file_paths() {
+        let value = serde_json::to_value(RestoreParams {
+            project_file_paths: vec![
+                "/repo/App/App.csproj".to_string(),
+                "/repo/Lib/Lib.csproj".to_string(),
+            ],
+        })
+        .unwrap();
+        assert_eq!(
+            value["projectFilePaths"],
+            serde_json::json!(["/repo/App/App.csproj", "/repo/Lib/Lib.csproj"])
+        );
+        let result: RestoreResult =
+            serde_json::from_value(serde_json::json!({ "success": false, "message": "nope" }))
+                .unwrap();
+        assert!(!result.success);
+        assert_eq!(result.message.as_deref(), Some("nope"));
     }
 
     #[test]

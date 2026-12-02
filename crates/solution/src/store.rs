@@ -13,8 +13,8 @@ use anyhow::Result;
 use gpui::{App, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 use lsp::{LanguageServer, LanguageServerId};
 use project::{
-    CreateOptions, Project, RemoveOptions, RenameOptions, UpdatedEntriesSet,
-    WorktreeId, lsp_store::roslyn_ext, trusted_worktrees::TrustedWorktrees,
+    CreateOptions, Project, RemoveOptions, RenameOptions, UpdatedEntriesSet, WorktreeId,
+    lsp_store::roslyn_ext, trusted_worktrees::TrustedWorktrees,
 };
 use std::collections::HashSet;
 
@@ -30,7 +30,7 @@ pub trait RoslynClient: Send + Sync + 'static {
 
     fn open_solution(&self, solution_path: &Path, cx: &AsyncApp) -> Task<Result<()>>;
 
-    fn restore(&self, cx: &AsyncApp) -> Task<Result<()>>;
+    fn restore(&self, project_paths: Vec<PathBuf>, cx: &AsyncApp) -> Task<Result<()>>;
 }
 
 /// Roslyn client backed by the worktree's running language server.
@@ -70,13 +70,13 @@ impl RoslynClient for LspRoslynClient {
         roslyn_ext::open_solution(server, solution_path, cx)
     }
 
-    fn restore(&self, cx: &AsyncApp) -> Task<Result<()>> {
+    fn restore(&self, project_paths: Vec<PathBuf>, cx: &AsyncApp) -> Task<Result<()>> {
         let Some(server) = cx.update(|cx| self.server(cx)) else {
             return Task::ready(Err(anyhow::anyhow!(
                 "Roslyn is not running for this worktree"
             )));
         };
-        roslyn_ext::restore(server, cx)
+        roslyn_ext::restore(server, &project_paths, cx)
     }
 }
 
@@ -119,8 +119,7 @@ impl SolutionSelection {
         }
         if let Some(target_framework) = &self.target_framework {
             let known = snapshot
-                .projects
-                .iter()
+                .all_projects()
                 .flat_map(|project| project.descendants())
                 .any(|node| node.target_framework.as_deref() == Some(target_framework.as_str()));
             if !known {
@@ -152,6 +151,11 @@ pub struct SolutionStore {
     file_operation_in_flight: bool,
     last_error: Option<String>,
     load_task: Option<Task<()>>,
+    roslyn_task: Option<Task<()>>,
+    file_operation_task: Option<Task<()>>,
+    roslyn_start_task: Option<Task<()>>,
+    roslyn_buffer_handle: Option<project::lsp_store::OpenLspBufferHandle>,
+    pending_include: Option<Operation>,
     operation_task: Option<Task<()>>,
     last_operation_details: Option<serde_json::Value>,
     pending_reload: Option<Task<()>>,
@@ -185,6 +189,11 @@ impl SolutionStore {
             file_operation_in_flight: false,
             last_error: None,
             load_task: None,
+            roslyn_task: None,
+            file_operation_task: None,
+            roslyn_start_task: None,
+            roslyn_buffer_handle: None,
+            pending_include: None,
             operation_task: None,
             last_operation_details: None,
             pending_reload: None,
@@ -230,6 +239,11 @@ impl SolutionStore {
             file_operation_in_flight: false,
             last_error: None,
             load_task: None,
+            roslyn_task: None,
+            file_operation_task: None,
+            roslyn_start_task: None,
+            roslyn_buffer_handle: None,
+            pending_include: None,
             operation_task: None,
             last_operation_details: None,
             pending_reload: None,
@@ -290,7 +304,11 @@ impl SolutionStore {
         true
     }
 
-    pub fn set_configuration(&mut self, configuration: Option<String>) -> bool {
+    pub fn set_configuration(
+        &mut self,
+        configuration: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(configuration) = &configuration {
             let Some(snapshot) = &self.snapshot else {
                 return false;
@@ -303,11 +321,18 @@ impl SolutionStore {
                 return false;
             }
         }
+        let changed = self.selection.configuration != configuration;
         self.selection.configuration = configuration;
-        true
+        if changed {
+            // Launch targets (TargetPath, OutputPath) depend on the active
+            // configuration, so the model has to be recomputed instead of
+            // reusing paths produced for the previous configuration.
+            self.reload(cx);
+        }
+        changed
     }
 
-    pub fn set_platform(&mut self, platform: Option<String>) -> bool {
+    pub fn set_platform(&mut self, platform: Option<String>, cx: &mut Context<Self>) -> bool {
         if let Some(platform) = &platform {
             let Some(snapshot) = &self.snapshot else {
                 return false;
@@ -316,8 +341,12 @@ impl SolutionStore {
                 return false;
             }
         }
+        let changed = self.selection.platform != platform;
         self.selection.platform = platform;
-        true
+        if changed {
+            self.reload(cx);
+        }
+        changed
     }
 
     pub fn set_target_framework(&mut self, target_framework: Option<String>) -> bool {
@@ -326,8 +355,7 @@ impl SolutionStore {
                 return false;
             };
             let known = snapshot
-                .projects
-                .iter()
+                .all_projects()
                 .flat_map(|project| project.descendants())
                 .any(|node| node.target_framework.as_deref() == Some(target_framework.as_str()));
             if !known {
@@ -393,8 +421,12 @@ impl SolutionStore {
         cx.notify();
 
         let backend = self.backend.clone();
+        let configuration = self.selection.configuration.clone();
+        let platform = self.selection.platform.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = backend.load(&path).await;
+            let outcome = backend
+                .load_with_build(&path, configuration, platform)
+                .await;
             Self::finish_load(this, outcome, cx);
         }));
     }
@@ -426,8 +458,10 @@ impl SolutionStore {
         cx.notify();
 
         let backend = self.backend.clone();
+        let configuration = self.selection.configuration.clone();
+        let platform = self.selection.platform.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = backend.reload().await;
+            let outcome = backend.reload_with_build(configuration, platform).await;
             Self::finish_load(this, outcome, cx);
         }));
     }
@@ -479,6 +513,60 @@ impl SolutionStore {
     }
 
     /// Called by the LSP subscription when Roslyn starts for the worktree.
+    /// Starts the C# language server without requiring the user to open a
+    /// `.cs` file first. Zed starts language servers per open buffer, so the
+    /// solution panel opens the first C# document in the background and keeps
+    /// the resulting LSP registration alive for as long as the store exists.
+    pub fn start_roslyn(&mut self, cx: &mut Context<Self>) {
+        if self.roslyn.is_available(cx) {
+            return;
+        }
+        let (Some(project), Some(worktree_id)) = (self.project.clone(), self.worktree_id) else {
+            return;
+        };
+        let worktree = project
+            .read(cx)
+            .worktree_store()
+            .read(cx)
+            .worktree_for_id(worktree_id, cx);
+        let Some(worktree) = worktree else {
+            return;
+        };
+        let path = worktree
+            .read(cx)
+            .files(false, 0)
+            .find(|entry| {
+                entry.kind.is_file()
+                    && entry
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("cs"))
+            })
+            .map(|entry| entry.path.clone());
+        let Some(path) = path else {
+            return;
+        };
+
+        let project_path = project::ProjectPath { worktree_id, path };
+        let opened = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+        self.roslyn_start_task = Some(cx.spawn(async move |this, cx| {
+            let buffer = match opened.await {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    log::warn!("failed to open a C# document for Roslyn: {error:#}");
+                    return;
+                }
+            };
+            let handle = project.update(cx, |project, cx| {
+                project.register_buffer_with_language_servers(&buffer, cx)
+            });
+            let _ = this.update(cx, |this, cx| {
+                this.roslyn_buffer_handle = Some(handle);
+                cx.notify();
+            });
+        }));
+    }
+
     pub fn notify_roslyn_available(&mut self, cx: &mut Context<Self>) {
         let Some(action) = self.coordinator.on_roslyn_started() else {
             return;
@@ -538,7 +626,7 @@ impl SolutionStore {
         match action {
             RoslynAction::OpenSolution(path) => {
                 let roslyn = self.roslyn.clone();
-                self.load_task = Some(cx.spawn(async move |this, cx| {
+                self.roslyn_task = Some(cx.spawn(async move |this, cx| {
                     if let Err(error) = roslyn.open_solution(&path, cx).await {
                         let _ = this.update(cx, |this, cx| {
                             let message = format!("Roslyn rejected {}: {error:#}", path.display());
@@ -552,8 +640,18 @@ impl SolutionStore {
             RoslynAction::RestoreSolution => {
                 let backend = self.backend.clone();
                 let roslyn = self.roslyn.clone();
-                self.load_task = Some(cx.spawn(async move |this, cx| {
-                    if let Err(error) = roslyn.restore(cx).await {
+                let project_paths = self
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| {
+                        snapshot
+                            .all_projects()
+                            .filter_map(|project| project.physical_path.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                self.roslyn_task = Some(cx.spawn(async move |this, cx| {
+                    if let Err(error) = roslyn.restore(project_paths, cx).await {
                         let _ = this.update(cx, |this, cx| {
                             let message = format!("Roslyn restore failed: {error:#}");
                             this.last_error = Some(message.clone());
@@ -649,6 +747,107 @@ impl SolutionStore {
         }
     }
 
+    /// Creates a file through `Project`/`Fs` and then syncs the project file.
+    /// The physical operation goes through the worktree so watchers, open
+    /// buffers and LSP see it; the backend only edits the project's item list.
+    pub fn create_solution_file(
+        &mut self,
+        path: PathBuf,
+        is_directory: bool,
+        project_path: String,
+        logical_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_in_flight {
+            self.fail_file_operation(
+                "another file operation is still running; wait for it to finish".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.pending_include = Some(Operation::AddInclude {
+            path: path.clone(),
+            project_path,
+            logical_path,
+        });
+        self.create_file(path, is_directory, cx);
+    }
+
+    /// Renames through `Project`/`Fs` and updates the matching project entry.
+    pub fn rename_solution_node(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        project_path: String,
+        is_directory: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_in_flight {
+            self.fail_file_operation(
+                "another file operation is still running; wait for it to finish".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.pending_include = Some(Operation::RenameInclude {
+            from: from.clone(),
+            to: to.clone(),
+            project_path,
+            is_directory,
+        });
+        self.rename_file(from, to, cx);
+    }
+
+    /// Deletes through the worktree's trash and then removes the project entry.
+    pub fn delete_solution_node(
+        &mut self,
+        path: PathBuf,
+        is_directory: bool,
+        project_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_in_flight {
+            self.fail_file_operation(
+                "another file operation is still running; wait for it to finish".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.pending_include = Some(Operation::RemoveInclude {
+            path: path.clone(),
+            project_path,
+        });
+        self.delete_file(path, is_directory, cx);
+    }
+
+    /// Moves a file between projects through the worktree and updates both
+    /// project item lists afterwards.
+    pub fn move_solution_node(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        source_project: String,
+        target_project: String,
+        logical_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_in_flight {
+            self.fail_file_operation(
+                "another file operation is still running; wait for it to finish".to_string(),
+                cx,
+            );
+            return;
+        }
+        self.pending_include = Some(Operation::MoveInclude {
+            from: from.clone(),
+            to: to.clone(),
+            source_project,
+            target_project,
+            logical_path,
+        });
+        self.rename_file(from, to, cx);
+    }
+
     /// Creates a file or directory through the worktree when the path belongs to
     /// one, so watchers, open buffers and LSP renames see the change. Paths
     /// outside the worktree go through `Fs`.
@@ -669,14 +868,15 @@ impl SolutionStore {
         if exists {
             self.file_operation_in_flight = false;
             self.fail_file_operation(
-                format!("{} already exists; refusing to overwrite it", path.display()),
+                format!(
+                    "{} already exists; refusing to overwrite it",
+                    path.display()
+                ),
                 cx,
             );
             return;
         }
-        let project_path = project
-            .read(cx)
-            .project_path_for_absolute_path(&path, cx);
+        let project_path = project.read(cx).project_path_for_absolute_path(&path, cx);
 
         let task = match project_path {
             Some(project_path) => {
@@ -709,9 +909,7 @@ impl SolutionStore {
             return;
         };
 
-        let from_project_path = project
-            .read(cx)
-            .project_path_for_absolute_path(&from, cx);
+        let from_project_path = project.read(cx).project_path_for_absolute_path(&from, cx);
         let to_project_path = project.read(cx).project_path_for_absolute_path(&to, cx);
 
         let task = match (from_project_path, to_project_path) {
@@ -761,9 +959,7 @@ impl SolutionStore {
             return;
         };
 
-        let project_path = project
-            .read(cx)
-            .project_path_for_absolute_path(&path, cx);
+        let project_path = project.read(cx).project_path_for_absolute_path(&path, cx);
 
         let task = match project_path {
             Some(project_path) => {
@@ -821,16 +1017,23 @@ impl SolutionStore {
     }
 
     fn track_file_change(&mut self, task: Task<anyhow::Result<()>>, cx: &mut Context<Self>) {
-        self.load_task = Some(cx.spawn(async move |this, cx| {
+        self.file_operation_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.file_operation_in_flight = false;
                 match result {
-                    Ok(()) => this.reload_after_mutation(cx),
-                    Err(error) => this.fail_file_operation(
-                        format!("file operation failed: {error:#}"),
-                        cx,
-                    ),
+                    Ok(()) => {
+                        if let Some(operation) = this.pending_include.take() {
+                            if !this.apply_operation(operation, cx) {
+                                this.reload_after_mutation(cx);
+                            }
+                        } else {
+                            this.reload_after_mutation(cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.fail_file_operation(format!("file operation failed: {error:#}"), cx)
+                    }
                 }
             });
         }));
@@ -845,6 +1048,7 @@ impl SolutionStore {
     }
 
     fn fail_file_operation(&mut self, message: String, cx: &mut Context<Self>) {
+        self.pending_include = None;
         self.last_error = Some(message.clone());
         cx.emit(SolutionStoreEvent::OperationFailed(message));
         cx.notify();
@@ -876,10 +1080,7 @@ impl SolutionStore {
         for path in operation.project_paths() {
             let path = PathBuf::from(path);
             if !is_within(&snapshot.root_directory, &path) {
-                self.fail_file_operation(
-                    format!("{} is outside the solution", path.display()),
-                    cx,
-                );
+                self.fail_file_operation(format!("{} is outside the solution", path.display()), cx);
                 return false;
             }
             if path.is_file() {
@@ -920,10 +1121,7 @@ impl SolutionStore {
                         this.reload_after_mutation(cx);
                     }
                     Err(error) => {
-                        this.fail_file_operation(
-                            format!("solution operation failed: {error}"),
-                            cx,
-                        );
+                        this.fail_file_operation(format!("solution operation failed: {error}"), cx);
                         // A backend failure may still have written part of the
                         // plan, so the model must come from disk, not memory.
                         this.reload_after_mutation(cx);
@@ -1087,9 +1285,76 @@ mod tests {
     use project::Fs as _;
 
     #[gpui::test]
-    async fn file_operations_use_the_worktree_inside_it_and_fs_outside(
+    async fn solution_file_creation_goes_through_the_worktree_and_syncs_includes(
         cx: &mut TestAppContext,
     ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/root",
+            json!({
+                "App.sln": "",
+                "App": { "App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />" }
+            }),
+        )
+        .await;
+        let project = project::Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("project has one worktree")
+                .read(cx)
+                .id()
+        });
+
+        let backend = Arc::new(FakeBackend::with_snapshot_root("App", "/root"));
+        let store = cx.new(|cx| {
+            SolutionStore::new(
+                project.clone(),
+                worktree_id,
+                backend.clone() as Arc<dyn SolutionBackend>,
+                cx,
+            )
+        });
+        store.update(cx, |store, cx| {
+            store.select_solution(PathBuf::from("/root/App.sln"), cx);
+            store.load(cx);
+        });
+        cx.run_until_parked();
+
+        store.update(cx, |store, cx| {
+            store.create_solution_file(
+                PathBuf::from("/root/App/New.cs"),
+                false,
+                "/root/App/App.csproj".to_string(),
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(
+            project.read_with(cx, |project, cx| project
+                .find_project_path("/root/App/New.cs", cx)
+                .is_some()),
+            "the worktree must own the created file"
+        );
+        let operations = backend.operations.lock().unwrap();
+        assert!(
+            operations
+                .iter()
+                .any(|plan| plan["operation"] == "addInclude"),
+            "the project file must be synced after the worktree operation: {operations:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn file_operations_use_the_worktree_inside_it_and_fs_outside(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1154,10 +1419,9 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(
-            project
-                .read_with(cx, |project, cx| project
-                    .find_project_path("/root/App/New.cs", cx)
-                    .is_some()),
+            project.read_with(cx, |project, cx| project
+                .find_project_path("/root/App/New.cs", cx)
+                .is_some()),
             "a file inside the worktree goes through Project and becomes a tracked entry"
         );
 
@@ -1215,12 +1479,9 @@ mod tests {
             Task::ready(Ok(()))
         }
 
-        fn restore(&self, _cx: &AsyncApp) -> Task<Result<()>> {
+        fn restore(&self, _project_paths: Vec<PathBuf>, _cx: &AsyncApp) -> Task<Result<()>> {
             *self.restored.lock().unwrap() += 1;
-            if self
-                .fail_restore
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
+            if self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
                 return Task::ready(Err(anyhow::anyhow!("injected restore failure")));
             }
             Task::ready(Ok(()))
@@ -1240,14 +1501,18 @@ mod tests {
 
     impl FakeBackend {
         fn with_snapshot(name: &str) -> Self {
+            Self::with_snapshot_root(name, "/repo")
+        }
+
+        fn with_snapshot_root(name: &str, root: &str) -> Self {
             let snapshot = SolutionSnapshot::parse(
                 &serde_json::to_vec(&json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "generation": 1,
-                    "solutionPath": "/repo/App.sln",
+                    "solutionPath": format!("{root}/App.sln"),
                     "name": name,
                     "format": "sln",
-                    "rootDirectory": "/repo",
+                    "rootDirectory": root,
                     "fingerprint": "abc",
                     "projects": [],
                 }))
@@ -1344,7 +1609,10 @@ mod tests {
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = std::result::Result<crate::session::OperationOutcome, SessionError>,
+                        Output = std::result::Result<
+                            crate::session::OperationOutcome,
+                            SessionError,
+                        >,
                     > + Send
                     + '_,
             >,
@@ -1358,7 +1626,10 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|name| Some(name.as_str()) == plan.get("operation").and_then(|value| value.as_str()));
+                    .any(|name| {
+                        Some(name.as_str())
+                            == plan.get("operation").and_then(|value| value.as_str())
+                    });
             Box::pin(async move {
                 if fail {
                     return Err(SessionError::BackendUnavailable(
@@ -1455,7 +1726,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::with_snapshot("App"));
         let store = cx.new(|cx| SolutionStore::new_detached(backend, roslyn, cx));
 
-        store.update(cx, |store, _| {
+        store.update(cx, |store, cx| {
             store.snapshot = Some(selection_snapshot(
                 &["Debug", "Release"],
                 &["Any CPU"],
@@ -1463,10 +1734,10 @@ mod tests {
             ));
             assert!(store.set_startup_project(Some(NodeId::new("proj:App"))));
             assert!(!store.set_startup_project(Some(NodeId::new("proj:Missing"))));
-            assert!(store.set_configuration(Some("Release".into())));
-            assert!(!store.set_configuration(Some("Staging".into())));
-            assert!(store.set_platform(Some("Any CPU".into())));
-            assert!(!store.set_platform(Some("x64".into())));
+            assert!(store.set_configuration(Some("Release".into()), cx));
+            assert!(!store.set_configuration(Some("Staging".into()), cx));
+            assert!(store.set_platform(Some("Any CPU".into()), cx));
+            assert!(!store.set_platform(Some("x64".into()), cx));
             assert!(store.set_target_framework(Some("net8.0".into())));
             assert!(!store.set_target_framework(Some("net6.0".into())));
         });
@@ -1508,9 +1779,7 @@ mod tests {
     fn failed_restore_is_reported_and_can_be_retried(cx: &mut TestAppContext) {
         let roslyn = Arc::new(FakeRoslyn::default());
         let backend = Arc::new(FakeBackend::with_snapshot("App"));
-        let store = cx.new(|cx| {
-            SolutionStore::new_detached(backend.clone(), roslyn.clone(), cx)
-        });
+        let store = cx.new(|cx| SolutionStore::new_detached(backend.clone(), roslyn.clone(), cx));
 
         store.update(cx, |store, cx| store.select_solution(solution(), cx));
         cx.run_until_parked();
@@ -1598,9 +1867,11 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        assert!(store
-            .read_with(cx, |store, _| store.last_error().map(str::to_string))
-            .is_some_and(|error| error.contains("injected operation failure")));
+        assert!(
+            store
+                .read_with(cx, |store, _| store.last_error().map(str::to_string))
+                .is_some_and(|error| error.contains("injected operation failure"))
+        );
         assert_eq!(*backend.reloads.lock().unwrap(), 1);
     }
 
@@ -1650,9 +1921,11 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["success"], true);
         assert_eq!(results[1]["success"], false);
-        assert!(store
-            .read_with(cx, |store, _| store.last_error().map(str::to_string))
-            .is_some_and(|error| error.contains("some operations failed")));
+        assert!(
+            store
+                .read_with(cx, |store, _| store.last_error().map(str::to_string))
+                .is_some_and(|error| error.contains("some operations failed"))
+        );
     }
 
     #[gpui::test]

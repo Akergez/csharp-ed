@@ -1,5 +1,8 @@
 name: Solution backend
 
+permissions:
+  contents: read
+
 on:
   pull_request:
     paths:

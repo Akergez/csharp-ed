@@ -42,6 +42,28 @@ pub enum Operation {
         trash_path: PathBuf,
         project_path: String,
     },
+    AddInclude {
+        path: PathBuf,
+        project_path: String,
+        logical_path: Option<String>,
+    },
+    RemoveInclude {
+        path: PathBuf,
+        project_path: String,
+    },
+    RenameInclude {
+        from: PathBuf,
+        to: PathBuf,
+        project_path: String,
+        is_directory: bool,
+    },
+    MoveInclude {
+        from: PathBuf,
+        to: PathBuf,
+        source_project: String,
+        target_project: String,
+        logical_path: Option<String>,
+    },
     MoveNode {
         target: NodeId,
         destination: NodeId,
@@ -116,6 +138,7 @@ pub enum Operation {
     },
     CreateSolutionFolder {
         name: String,
+        parent: Option<String>,
     },
     RenameSolutionFolder {
         logical_path: String,
@@ -168,7 +191,11 @@ impl Operation {
             | Self::DeleteConfiguration { .. }
             | Self::CreatePlatform { .. }
             | Self::RenamePlatform { .. }
-            | Self::DeletePlatform { .. } => None,
+            | Self::DeletePlatform { .. }
+            | Self::AddInclude { .. }
+            | Self::RemoveInclude { .. }
+            | Self::RenameInclude { .. }
+            | Self::MoveInclude { .. } => None,
         }
     }
 
@@ -176,7 +203,11 @@ impl Operation {
         match self {
             Self::CreateFile { parent, .. } | Self::CreateFolder { parent, .. } => vec![parent],
             Self::RenameNode { target, .. } | Self::DeleteNode { target, .. } => vec![target],
-            Self::RestoreNode { .. } => Vec::new(),
+            Self::RestoreNode { .. }
+            | Self::AddInclude { .. }
+            | Self::RemoveInclude { .. }
+            | Self::RenameInclude { .. }
+            | Self::MoveInclude { .. } => Vec::new(),
             Self::MoveNode {
                 target,
                 destination,
@@ -219,6 +250,10 @@ impl Operation {
             Self::RenameNode { .. } => "rename",
             Self::DeleteNode { .. } => "delete",
             Self::RestoreNode { .. } => "restoreFile",
+            Self::AddInclude { .. } => "addInclude",
+            Self::RemoveInclude { .. } => "removeInclude",
+            Self::RenameInclude { .. } => "renameInclude",
+            Self::MoveInclude { .. } => "moveInclude",
             Self::MoveNode { .. } => "move",
             Self::AddProjectReference { .. } => "addProjectReference",
             Self::RemoveProjectReference { .. } => "removeProjectReference",
@@ -252,8 +287,16 @@ impl Operation {
             | Self::RenameNode { project_path, .. }
             | Self::DeleteNode { project_path, .. }
             | Self::RestoreNode { project_path, .. }
+            | Self::AddInclude { project_path, .. }
+            | Self::RemoveInclude { project_path, .. }
+            | Self::RenameInclude { project_path, .. }
             | Self::AddPackage { project_path, .. }
             | Self::RemovePackage { project_path, .. } => vec![project_path.as_str()],
+            Self::MoveInclude {
+                source_project,
+                target_project,
+                ..
+            } => vec![source_project.as_str(), target_project.as_str()],
             Self::MoveNode {
                 source_project,
                 target_project,
@@ -310,16 +353,19 @@ impl Operation {
             | Self::CreatePlatform { name, .. }
             | Self::RenamePlatform { name, .. }
             | Self::DeletePlatform { name } => vec![name.as_str()],
-            Self::CreateSolutionFolder { name } => vec![name.as_str()],
-            Self::RenameSolutionFolder { new_name, .. }
-            | Self::RenameProject { new_name, .. } => vec![new_name.as_str()],
+            Self::CreateSolutionFolder { name, .. } => vec![name.as_str()],
+            Self::RenameSolutionFolder { new_name, .. } | Self::RenameProject { new_name, .. } => {
+                vec![new_name.as_str()]
+            }
             _ => Vec::new(),
         }
     }
 
     fn extra_json(&self) -> serde_json::Value {
         match self {
-            Self::CreateSolutionFolder { name } => serde_json::json!({ "name": name }),
+            Self::CreateSolutionFolder { name, parent } => {
+                serde_json::json!({ "name": name, "parent": parent })
+            }
             Self::RenameSolutionFolder {
                 logical_path,
                 new_name,
@@ -374,15 +420,48 @@ impl Operation {
                 "projectPath": project_path,
                 "name": new_name,
             }),
-            Self::CreateFile {
+            Self::AddInclude {
                 path,
                 project_path,
-                ..
+                logical_path,
+            } => serde_json::json!({
+                "path": path.to_string_lossy(),
+                "projectPath": project_path,
+                "logicalPath": logical_path,
+            }),
+            Self::RemoveInclude { path, project_path } => serde_json::json!({
+                "path": path.to_string_lossy(),
+                "projectPath": project_path,
+            }),
+            Self::RenameInclude {
+                from,
+                to,
+                project_path,
+                is_directory,
+            } => serde_json::json!({
+                "from": from.to_string_lossy(),
+                "to": to.to_string_lossy(),
+                "projectPath": project_path,
+                "isDirectory": is_directory,
+            }),
+            Self::MoveInclude {
+                from,
+                to,
+                source_project,
+                target_project,
+                logical_path,
+            } => serde_json::json!({
+                "from": from.to_string_lossy(),
+                "to": to.to_string_lossy(),
+                "sourceProjectPath": source_project,
+                "targetProjectPath": target_project,
+                "logicalPath": logical_path,
+            }),
+            Self::CreateFile {
+                path, project_path, ..
             }
             | Self::CreateFolder {
-                path,
-                project_path,
-                ..
+                path, project_path, ..
             } => serde_json::json!({
                 "path": path.to_string_lossy(),
                 "isDirectory": matches!(self, Self::CreateFolder { .. }),
@@ -399,9 +478,7 @@ impl Operation {
                 "projectPaths": [project_path],
             }),
             Self::DeleteNode {
-                path,
-                project_path,
-                ..
+                path, project_path, ..
             } => serde_json::json!({
                 "path": path.to_string_lossy(),
                 "projectPaths": [project_path],
@@ -526,7 +603,10 @@ impl OperationPlan {
             "names": names,
             "paths": paths,
         });
-        if let (Some(target), Some(extra)) = (value.as_object_mut(), self.operation.extra_json().as_object()) {
+        if let (Some(target), Some(extra)) = (
+            value.as_object_mut(),
+            self.operation.extra_json().as_object(),
+        ) {
             for (key, value) in extra {
                 target.insert(key.clone(), value.clone());
             }
@@ -567,14 +647,22 @@ impl std::fmt::Display for PreflightError {
                 write!(f, "node {node} does not support '{}'", capability.as_wire())
             }
             Self::UnsupportedNode { node, kind } => {
-                write!(f, "node {node} of kind '{}' is not supported", kind.as_wire())
+                write!(
+                    f,
+                    "node {node} of kind '{}' is not supported",
+                    kind.as_wire()
+                )
             }
             Self::PathEscapesSolution(path) => {
                 write!(f, "path {} is outside the solution", path.display())
             }
             Self::InvalidName(name) => write!(f, "name {name:?} is not valid"),
             Self::FingerprintMismatch(path) => {
-                write!(f, "{} changed outside Zed; reload before retrying", path.display())
+                write!(
+                    f,
+                    "{} changed outside Zed; reload before retrying",
+                    path.display()
+                )
             }
         }
     }
@@ -655,11 +743,15 @@ fn validate_name(name: &str) -> Result<(), PreflightError> {
         (components.next(), components.next()),
         (Some(std::path::Component::Normal(_)), None)
     );
-    let invalid_characters = ['/', '\\', '\0', ';', '&', '|', '`', '$', '<', '>', '"', '\''];
+    let invalid_characters = [
+        '/', '\\', '\0', ';', '&', '|', '`', '$', '<', '>', '"', '\'',
+    ];
     if name.is_empty()
         || name == ".."
         || !single_component
-        || name.chars().any(|character| invalid_characters.contains(&character))
+        || name
+            .chars()
+            .any(|character| invalid_characters.contains(&character))
     {
         return Err(PreflightError::InvalidName(name.to_string()));
     }
@@ -791,10 +883,7 @@ mod tests {
                 ),
             )
             .unwrap_err();
-        assert_eq!(
-            error,
-            PreflightError::InvalidName("../../outside".into())
-        );
+        assert_eq!(error, PreflightError::InvalidName("../../outside".into()));
 
         let error = model
             .preflight(
@@ -870,10 +959,12 @@ mod tests {
 
         let value = plan(Operation::CreateSolutionFolder {
             name: "Tools".into(),
+            parent: Some("src".into()),
         })
         .to_json();
         assert_eq!(value["operation"], "createSolutionFolder");
         assert_eq!(value["name"], "Tools");
+        assert_eq!(value["parent"], "src");
 
         let value = plan(Operation::DeleteSolutionFolder {
             logical_path: "/Tools/".into(),

@@ -51,6 +51,25 @@ pub trait SolutionBackend: Send + Sync + 'static {
         &self,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<LoadOutcome, SessionError>> + Send + '_>>;
 
+    fn load_with_build<'a>(
+        &'a self,
+        solution_path: &'a Path,
+        _configuration: Option<String>,
+        _platform: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<LoadOutcome, SessionError>> + Send + 'a>>
+    {
+        self.load(solution_path)
+    }
+
+    fn reload_with_build(
+        &self,
+        _configuration: Option<String>,
+        _platform: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<LoadOutcome, SessionError>> + Send + '_>>
+    {
+        self.reload()
+    }
+
     fn restore(
         &self,
         path: Option<PathBuf>,
@@ -63,8 +82,9 @@ pub trait SolutionBackend: Send + Sync + 'static {
     fn apply_operation(
         &self,
         _plan: Value,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<OperationOutcome, SessionError>> + Send + '_>>
-    {
+    ) -> Pin<
+        Box<dyn Future<Output = std::result::Result<OperationOutcome, SessionError>> + Send + '_>,
+    > {
         Box::pin(async {
             Err(SessionError::BackendUnavailable(
                 "this backend does not support solution operations".to_string(),
@@ -82,8 +102,7 @@ pub trait SolutionBackend: Send + Sync + 'static {
         &'a self,
         _query: &'a str,
         _include_prerelease: bool,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>> {
         Box::pin(async { Ok(Value::Array(Vec::new())) })
     }
 
@@ -91,8 +110,7 @@ pub trait SolutionBackend: Send + Sync + 'static {
         &'a self,
         _id: &'a str,
         _include_prerelease: bool,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>> {
         Box::pin(async { Ok(Value::Null) })
     }
 
@@ -100,7 +118,8 @@ pub trait SolutionBackend: Send + Sync + 'static {
         &self,
         path: Option<PathBuf>,
         _sources: Vec<String>,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<RestoreOutcome, SessionError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<RestoreOutcome, SessionError>> + Send + '_>>
+    {
         self.restore(path)
     }
 }
@@ -133,11 +152,40 @@ impl SolutionBackend for BackendSession {
         Box::pin(BackendSession::close(self))
     }
 
+    fn load_with_build<'a>(
+        &'a self,
+        solution_path: &'a Path,
+        configuration: Option<String>,
+        platform: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<LoadOutcome, SessionError>> + Send + 'a>>
+    {
+        Box::pin(BackendSession::load_with_build(
+            self,
+            solution_path,
+            configuration,
+            platform,
+        ))
+    }
+
+    fn reload_with_build(
+        &self,
+        configuration: Option<String>,
+        platform: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<LoadOutcome, SessionError>> + Send + '_>>
+    {
+        Box::pin(BackendSession::reload_with_build(
+            self,
+            configuration,
+            platform,
+        ))
+    }
+
     fn apply_operation(
         &self,
         plan: Value,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<OperationOutcome, SessionError>> + Send + '_>>
-    {
+    ) -> Pin<
+        Box<dyn Future<Output = std::result::Result<OperationOutcome, SessionError>> + Send + '_>,
+    > {
         Box::pin(BackendSession::apply_operation(self, plan))
     }
 
@@ -151,8 +199,7 @@ impl SolutionBackend for BackendSession {
         &'a self,
         query: &'a str,
         include_prerelease: bool,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>> {
         Box::pin(BackendSession::search_packages(
             self,
             query,
@@ -164,16 +211,20 @@ impl SolutionBackend for BackendSession {
         &'a self,
         id: &'a str,
         include_prerelease: bool,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>>
-    {
-        Box::pin(BackendSession::package_versions(self, id, include_prerelease))
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, SessionError>> + Send + 'a>> {
+        Box::pin(BackendSession::package_versions(
+            self,
+            id,
+            include_prerelease,
+        ))
     }
 
     fn restore_with_sources(
         &self,
         path: Option<PathBuf>,
         sources: Vec<String>,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<RestoreOutcome, SessionError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<RestoreOutcome, SessionError>> + Send + '_>>
+    {
         Box::pin(BackendSession::restore_with_sources(self, path, sources))
     }
 }
@@ -263,26 +314,55 @@ impl BackendSession {
         &self,
         solution_path: &Path,
     ) -> std::result::Result<LoadOutcome, SessionError> {
+        self.load_with_build(solution_path, None, None).await
+    }
+
+    pub async fn load_with_build(
+        &self,
+        solution_path: &Path,
+        configuration: Option<String>,
+        platform: Option<String>,
+    ) -> std::result::Result<LoadOutcome, SessionError> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let client = self.client().await?;
 
+        let mut params = json!({ "solutionPath": solution_path.to_string_lossy() });
+        if let Some(configuration) = configuration {
+            params["configuration"] = Value::String(configuration);
+        }
+        if let Some(platform) = platform {
+            params["platform"] = Value::String(platform);
+        }
+
         let result = client
-            .request_with_timeout(
-                "loadSolution",
-                json!({ "solutionPath": solution_path.to_string_lossy() }),
-                LOAD_TIMEOUT,
-            )
+            .request_with_timeout("loadSolution", params, LOAD_TIMEOUT)
             .await;
 
         self.finish_load(generation, result)
     }
 
     pub async fn reload(&self) -> std::result::Result<LoadOutcome, SessionError> {
+        self.reload_with_build(None, None).await
+    }
+
+    pub async fn reload_with_build(
+        &self,
+        configuration: Option<String>,
+        platform: Option<String>,
+    ) -> std::result::Result<LoadOutcome, SessionError> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let client = self.client().await?;
 
+        let mut params = serde_json::Map::new();
+        if let Some(configuration) = configuration {
+            params.insert("configuration".to_string(), Value::String(configuration));
+        }
+        if let Some(platform) = platform {
+            params.insert("platform".to_string(), Value::String(platform));
+        }
+
         let result = client
-            .request_with_timeout("reloadSolution", json!({}), LOAD_TIMEOUT)
+            .request_with_timeout("reloadSolution", Value::Object(params), LOAD_TIMEOUT)
             .await;
 
         self.finish_load(generation, result)

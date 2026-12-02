@@ -48,7 +48,9 @@ actions!(
         /// Toggles the terminal panel.
         Toggle,
         /// Toggles focus on the terminal panel.
-        ToggleFocus
+        ToggleFocus,
+        /// Stops the task running in the active terminal.
+        KillActiveTask
     ]
 );
 
@@ -67,6 +69,11 @@ pub fn init(cx: &mut App) {
                     if !workspace.toggle_panel_focus::<TerminalPanel>(window, cx) {
                         workspace.close_panel::<TerminalPanel>(window, cx);
                     }
+                }
+            });
+            workspace.register_action(|workspace, _: &KillActiveTask, _window, cx| {
+                if let Some(panel) = workspace.panel::<TerminalPanel>(cx) {
+                    panel.update(cx, |panel, cx| panel.kill_active_task(cx));
                 }
             });
         },
@@ -1215,6 +1222,22 @@ impl TerminalPanel {
 
     fn has_no_terminals(&self, cx: &App) -> bool {
         self.active_pane.read(cx).items_len() == 0 && self.pending_terminals_to_add == 0
+    }
+
+    /// Stops the task running in the active terminal tab.
+    pub fn kill_active_task(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = self.active_pane.read(cx).active_item() else {
+            return false;
+        };
+        let Some(terminal_view) = item.downcast::<TerminalView>() else {
+            return false;
+        };
+        terminal_view.update(cx, |view, cx| {
+            view.terminal().update(cx, |terminal, _| {
+                terminal.kill_active_task();
+            });
+        });
+        true
     }
 
     pub fn assistant_enabled(&self) -> bool {

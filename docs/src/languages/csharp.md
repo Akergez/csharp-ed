@@ -224,9 +224,11 @@ The panel requires:
 
 - a local workspace that has been granted trust, since loading the model runs
   MSBuild and `dotnet`;
-- the Roslyn language server, which is used to read the solution. If C# is
-  configured to run only `csharp-ls` or OmniSharp, the panel explains the
-  limitation and keeps your language server choice unchanged.
+- the Roslyn language server, which is used to read the solution. The panel
+  starts Roslyn itself by registering the first C# document in the worktree, so
+  opening a `.cs` file manually is not required. If C# is configured to run only
+  `csharp-ls` or OmniSharp, the panel explains the limitation and keeps your
+  language server choice unchanged.
 
 When the worktree contains exactly one `.sln` or `.slnx` file it is selected
 automatically; otherwise the panel asks which solution to open. The selection
@@ -285,8 +287,10 @@ non-SDK projects, get an explicit entry instead.
 Virtual and linked files keep their logical path and physical path separate.
 The tree marks them with `virtual` and `linked`, and opening one opens the
 physical file. Moving a file across projects shows the target physical path
-before the operation. Deletions go to `.zed/solution-trash` inside the solution
-root; the file is not silently overwritten when a target path already exists.
+before the operation. File creation, renames and deletions go through the same
+worktree APIs as the Project Panel, so open buffers, watchers and LSP
+`willRename`/`didRename` see them; the backend only updates the project item
+list afterwards. A target path is never silently overwritten.
 
 ### Project references and NuGet
 
@@ -296,10 +300,11 @@ a reference updates only the selected project. A restore runs after reference
 and package changes; its output is reported separately from the file edit.
 
 `Add package` and `Update package` write a `PackageReference` and then run
-`dotnet restore`, optionally with an explicit source. Search and version
-lookups use the NuGet sources configured for the user; when a source is
-unavailable, the error is shown without changing the project and without
-printing credentials.
+`dotnet restore`. An explicitly chosen source is passed to both the package
+lookup and that restore. Batch updates are applied per project, with a separate
+success or error for each project. Search and version lookups use the NuGet
+sources configured for the user; when a source is unavailable, the error is
+shown without changing the project and without printing credentials.
 
 ### Configurations, platforms and build targets
 
@@ -325,18 +330,24 @@ The toolbar buttons run the startup project:
   working directory and launch arguments. It uses the existing
   `dap.netcoredbg` settings (binary path, arguments and environment) rather
   than a separate debugger mechanism.
-- **Stop** sends Ctrl-C to the focused task terminal; Cancel next to an
-  in-flight solution operation aborts it before the next write and reloads the
-  model from disk.
+- **Stop** kills the running task through the terminal, or stops the active
+  debug session through the debugger; Cancel next to an in-flight solution
+  operation aborts it before the next write and reloads the model from disk.
 
 Unsupported project types stay in the tree with a diagnostic and only expose
 actions that are safe for them; file, reference and package operations are
 rejected with an explanation before any file is changed.
-The panel relies on the `Zed.SolutionService` backend. Development builds look
-for it at `crates/solution/backend/build/publish/Zed.SolutionService.dll` (build
-it with `script/publish-solution-backend`); `ZED_SOLUTION_BACKEND` can point at
-another copy. The published backend is framework-dependent and needs a .NET SDK
-that can load the solution.
+The panel relies on the `Zed.SolutionService` backend. Packaged Zed builds ship
+it next to the editor (`libexec/solution-backend` on Linux, `Resources` in the
+macOS bundle and `solution-backend` next to `Zed.exe` on Windows). The packaging
+scripts publish it with `script/publish-solution-backend` automatically, so an
+installed editor does not need a manual publish step. The backend is
+framework-dependent and needs a .NET SDK that can load the solution.
+
+Development builds additionally look for
+`crates/solution/backend/build/publish/Zed.SolutionService.dll`; build it with
+`script/publish-solution-backend`. `ZED_SOLUTION_BACKEND` can point at another
+copy or directory.
 
 ## See Also
 

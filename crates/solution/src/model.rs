@@ -461,8 +461,7 @@ impl SolutionSnapshot {
     /// `previous`. Unchanged projects keep their stable ids and are not
     /// reported, so the UI does not treat them as updated.
     pub fn changed_project_ids(&self, previous: &SolutionSnapshot) -> Vec<NodeId> {
-        self.projects
-            .iter()
+        self.all_projects()
             .filter(|project| {
                 previous
                     .project(&project.id)
@@ -473,8 +472,19 @@ impl SolutionSnapshot {
             .collect()
     }
 
+    /// Every project in the solution, including projects nested inside solution
+    /// folders. Solution folders are logical containers, so a project is not
+    /// less of a project when it is not directly under the solution root.
+    pub fn all_projects(&self) -> impl Iterator<Item = &SolutionNode> {
+        self.solution_folders
+            .iter()
+            .flat_map(SolutionNode::descendants)
+            .chain(self.projects.iter())
+            .filter(|node| node.kind == NodeKind::Project)
+    }
+
     pub fn project(&self, id: &NodeId) -> Option<&SolutionNode> {
-        self.projects.iter().find(|project| &project.id == id)
+        self.all_projects().find(|project| &project.id == id)
     }
 
     /// Finds the document node whose canonical physical path equals `path`.
@@ -676,6 +686,32 @@ mod tests {
                 .id
                 .as_str(),
             "doc:proj:b:Program.cs"
+        );
+    }
+
+    #[test]
+    fn projects_nested_in_solution_folders_are_real_projects() {
+        let mut value = snapshot(vec![]);
+        value["solutionFolders"] = serde_json::json!([{
+            "id": "folder:src",
+            "kind": "solutionFolder",
+            "name": "src",
+            "logicalPath": "/src/",
+            "children": [project("proj:a", "A", vec![])]
+        }]);
+        let snapshot = parse(value);
+
+        assert_eq!(snapshot.all_projects().count(), 1);
+        assert_eq!(
+            snapshot
+                .project(&NodeId::new("proj:a"))
+                .map(|node| node.name.as_str()),
+            Some("A")
+        );
+        assert!(
+            snapshot
+                .project_fingerprint(&NodeId::new("proj:a"))
+                .is_none()
         );
     }
 

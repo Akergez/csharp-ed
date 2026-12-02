@@ -120,6 +120,14 @@ function BuildZedAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
+
+    # Framework-dependent Roslyn solution backend, discovered next to Zed.exe.
+    $backendDir = Join-Path $innoDir "solution-backend"
+    bash ./script/publish-solution-backend $backendDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to publish the C# solution backend."
+    }
+    Get-ChildItem -Path $backendDir -Filter *.zip | Remove-Item -Force
     # Build explorer_command_injector.dll
     switch ($channel) {
         "stable" {

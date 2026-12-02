@@ -21,9 +21,17 @@ public sealed class SolutionLoader
 
     private static readonly string[] FileKinds = ["Compile", "Content", "None", "EmbeddedResource"];
 
+    public Task<SolutionSnapshot> LoadAsync(
+        string solutionPath,
+        long generation,
+        CancellationToken cancellationToken) =>
+        LoadAsync(solutionPath, generation, configuration: null, platform: null, cancellationToken);
+
     public async Task<SolutionSnapshot> LoadAsync(
         string solutionPath,
         long generation,
+        string? configuration,
+        string? platform,
         CancellationToken cancellationToken)
     {
         JsonRpc.BuildEnvironment.Initialize();
@@ -56,8 +64,14 @@ public sealed class SolutionLoader
         var rootDirectory = Path.GetDirectoryName(solutionPath) ?? string.Empty;
         var configurations = model.BuildTypes.Count > 0 ? model.BuildTypes.ToArray() : ["Debug", "Release"];
         var platforms = model.Platforms.Count > 0 ? model.Platforms.ToArray() : ["Any CPU"];
-        var configuration = configurations.FirstOrDefault() ?? "Debug";
-        var platform = platforms.FirstOrDefault() ?? "Any CPU";
+        var activeConfiguration = configuration is not null
+            && configurations.Contains(configuration, StringComparer.Ordinal)
+            ? configuration
+            : configurations.FirstOrDefault() ?? "Debug";
+        var activePlatform = platform is not null
+            && platforms.Contains(platform, StringComparer.Ordinal)
+            ? platform
+            : platforms.FirstOrDefault() ?? "Any CPU";
 
         var diagnostics = new List<SolutionDiagnostic>();
         var projectEntries = new List<ProjectEntry>();
@@ -95,14 +109,14 @@ public sealed class SolutionLoader
             var cacheKey = string.Join(
                 '|',
                 entry.ProjectId,
-                configuration,
-                platform,
+                activeConfiguration,
+                activePlatform,
                 projectFingerprint);
             activeCacheKeys.Add(cacheKey);
 
             if (!projectCache.TryGetValue(cacheKey, out var projectNode))
             {
-                projectNode = LoadProjectNode(entry, canonicalToProject, workspace, configuration, platform, cancellationToken);
+                projectNode = LoadProjectNode(entry, canonicalToProject, workspace, activeConfiguration, activePlatform, cancellationToken);
                 projectNode.Fingerprint = projectFingerprint;
                 projectCache[cacheKey] = projectNode;
             }

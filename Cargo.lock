@@ -17226,6 +17226,7 @@ dependencies = [
  "anyhow",
  "collections",
  "db",
+ "debugger_ui",
  "gpui",
  "project",
  "serde",

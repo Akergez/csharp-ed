@@ -101,6 +101,7 @@ pub(crate) fn bundle_mac(
                 job.add_step(set_release_channel(platform, release_channel))
             })
             .add_step(steps::setup_node())
+            .add_step(steps::setup_dotnet())
             .add_step(steps::setup_sentry())
             .add_step(steps::clear_target_dir_if_large(runners::Platform::Mac))
             .add_step(print_macos_toolchain())
@@ -192,6 +193,7 @@ pub(crate) fn bundle_linux(
                 job.add_step(set_release_channel(platform, release_channel))
             })
             .add_step(steps::setup_sentry())
+            .add_step(steps::setup_dotnet())
             .map(steps::install_linux_dependencies)
             .add_step(steps::script(if require_sentry {
                 "./script/bundle-linux --require-sentry"
@@ -236,6 +238,7 @@ pub(crate) fn bundle_windows(
                 job.add_step(set_release_channel(platform, release_channel))
             })
             .add_step(steps::setup_sentry())
+            .add_step(steps::setup_dotnet())
             .add_step(steps::clear_target_dir_if_large(platform))
             .add_step(bundle_windows(arch))
             .add_step(upload_artifact(&format!("target/{artifact_name}")))

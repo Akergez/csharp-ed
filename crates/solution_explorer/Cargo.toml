@@ -16,6 +16,7 @@ doctest = false
 anyhow.workspace = true
 collections.workspace = true
 db.workspace = true
+debugger_ui.workspace = true
 gpui.workspace = true
 project.workspace = true
 serde.workspace = true
