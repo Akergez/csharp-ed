@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Microsoft.VisualStudio.SolutionPersistence.Serializer;
 using Zed.SolutionService.Solutions;
 
 namespace Zed.SolutionService.Tests;
@@ -14,7 +15,8 @@ public sealed class SolutionLoaderTests
     private static async Task<SolutionSnapshot> LoadAsync(
         string relativePath,
         string? configuration,
-        string? platform)
+        string? platform,
+        Action<string>? customizeSolution = null)
     {
         var sourcePath = Path.Combine(FixturesDirectory(), relativePath);
         var sourceDirectory = Path.GetDirectoryName(sourcePath)!;
@@ -32,9 +34,11 @@ public sealed class SolutionLoaderTests
             CopyFixtureDirectory(sourceDirectory, temporaryDirectory);
             WriteAssetsFixture(temporaryDirectory);
 
+            var copiedSolution = Path.Combine(temporaryDirectory, solutionFile);
+            customizeSolution?.Invoke(copiedSolution);
             var loader = new SolutionLoader();
             return await loader.LoadAsync(
-                Path.Combine(temporaryDirectory, solutionFile),
+                copiedSolution,
                 generation: 1,
                 configuration,
                 platform,
@@ -204,6 +208,137 @@ public sealed class SolutionLoaderTests
         Assert.Contains($"{Path.DirectorySeparatorChar}Debug{Path.DirectorySeparatorChar}", debugApp.OutputPath);
         Assert.Contains($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}", releaseApp.OutputPath);
         Assert.NotEqual(debugApp.OutputPath, releaseApp.OutputPath);
+    }
+
+    [Fact]
+    public async Task LaunchTargetsUseSolutionToProjectConfigurationMappings()
+    {
+        var snapshot = await LoadAsync(
+            "BasicSolution/BasicSolution.sln",
+            "Release",
+            "Any CPU",
+            solutionPath =>
+            {
+                var serializer = SolutionSerializers.GetSerializerByMoniker(solutionPath)!;
+                var model = serializer.OpenAsync(solutionPath, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                var app = model.SolutionProjects.Single(project =>
+                    project.FilePath.EndsWith("App.csproj", StringComparison.OrdinalIgnoreCase));
+                var contents = File.ReadAllText(solutionPath);
+                var projectGuid = $"{{{app.Id.ToString("D").ToUpperInvariant()}}}";
+                var prefix = $"{projectGuid}.Release|Any CPU";
+                var remapped = contents.Replace(
+                    $"{prefix}.ActiveCfg = Release|Any CPU",
+                    $"{prefix}.ActiveCfg = Debug|Any CPU",
+                    StringComparison.Ordinal);
+                remapped = remapped.Replace(
+                    $"{prefix}.Build.0 = Release|Any CPU",
+                    $"{prefix}.Build.0 = Debug|Any CPU",
+                    StringComparison.Ordinal);
+                Assert.NotEqual(contents, remapped);
+                File.WriteAllText(solutionPath, remapped);
+            });
+
+        var app = snapshot.LaunchTargets.First(target =>
+            target.ProjectId == FindProject(snapshot, "App").Id);
+        var library = snapshot.LaunchTargets.First(target =>
+            target.ProjectId == FindProject(snapshot, "Lib").Id);
+        Assert.Equal("Debug", app.Configuration);
+        Assert.Equal("Any CPU", app.Platform);
+        Assert.Contains($"{Path.DirectorySeparatorChar}Debug{Path.DirectorySeparatorChar}", app.OutputPath);
+        Assert.DoesNotContain($"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}", app.OutputPath);
+        Assert.Equal("Release", library.Configuration);
+        Assert.Equal("Any CPU", library.Platform);
+        Assert.False(library.IsRunnable);
+    }
+
+    [Fact]
+    public async Task BuildOutputsInsideBinAndObjAreNotShownAsDocuments()
+    {
+        var snapshot = await LoadAsync(
+            "BasicSolution/BasicSolution.sln",
+            null,
+            null,
+            solutionPath =>
+            {
+                var directory = Path.GetDirectoryName(solutionPath)!;
+                var appDirectory = Path.Combine(directory, "App");
+                File.WriteAllText(Path.Combine(appDirectory, "App.csproj"), """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup>
+                        <OutputType>Exe</OutputType>
+                        <TargetFramework>net10.0</TargetFramework>
+                        <AssemblyName>App</AssemblyName>
+                      </PropertyGroup>
+                      <ItemGroup>
+                        <ProjectReference Include="../Lib/Lib.csproj" />
+                      </ItemGroup>
+                      <ItemGroup>
+                        <Compile Include="obj/Debug/net10.0/App.GlobalUsings.g.cs" />
+                        <None Include="bin/Debug/net10.0/App.dll" />
+                        <None Include="bin/Debug/net10.0/App.pdb" />
+                        <None Include="lib/native.dll" />
+                        <None Include="lib/readme.txt" />
+                        <None Include="docs/readme.md" />
+                        <Content Include="appsettings.json" />
+                      </ItemGroup>
+                    </Project>
+                    """);
+                var outputDirectory = Path.Combine(appDirectory, "bin", "Debug", "net10.0");
+                Directory.CreateDirectory(outputDirectory);
+                File.WriteAllText(Path.Combine(outputDirectory, "App.dll"), "");
+                File.WriteAllText(Path.Combine(outputDirectory, "App.pdb"), "");
+                var intermediateDirectory = Path.Combine(appDirectory, "obj", "Debug", "net10.0");
+                Directory.CreateDirectory(intermediateDirectory);
+                File.WriteAllText(
+                    Path.Combine(intermediateDirectory, "App.GlobalUsings.g.cs"),
+                    "global using global::System;");
+                Directory.CreateDirectory(Path.Combine(appDirectory, "docs"));
+                File.WriteAllText(Path.Combine(appDirectory, "docs", "readme.md"), "# App");
+                Directory.CreateDirectory(Path.Combine(appDirectory, "lib"));
+                File.WriteAllText(Path.Combine(appDirectory, "lib", "native.dll"), "");
+                File.WriteAllText(Path.Combine(appDirectory, "lib", "readme.txt"), "lib");
+                File.WriteAllText(Path.Combine(appDirectory, "appsettings.json"), "{}");
+            });
+
+        var app = FindProject(snapshot, "App");
+        var names = Flatten(snapshot)
+            .Where(node => node.ProjectId == app.Id)
+            .Select(node => node.Name)
+            .ToList();
+        Assert.Contains("Program.cs", names);
+        Assert.Contains("readme.md", names);
+        Assert.Contains("readme.txt", names);
+        Assert.Contains("appsettings.json", names);
+        Assert.DoesNotContain("App.dll", names);
+        Assert.DoesNotContain("native.dll", names);
+        Assert.DoesNotContain("App.pdb", names);
+        Assert.DoesNotContain("App.GlobalUsings.g.cs", names);
+    }
+
+    [Fact]
+    public async Task EvaluationFailuresReportTheUnderlyingMSBuildError()
+    {
+        var snapshot = await LoadAsync(
+            "BasicSolution/BasicSolution.sln",
+            null,
+            null,
+            solutionPath =>
+            {
+                var directory = Path.GetDirectoryName(solutionPath)!;
+                var projectPath = Path.Combine(directory, "App", "App.csproj");
+                var contents = File.ReadAllText(projectPath);
+                contents = contents.Replace(
+                    "</Project>",
+                    "  83.220.169.155\n</Project>",
+                    StringComparison.Ordinal);
+                File.WriteAllText(projectPath, contents);
+            });
+
+        var app = FindProject(snapshot, "App");
+        var diagnostic = Assert.Single(app.Diagnostics);
+        Assert.Contains("MSBuild", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains("unrecognized", diagnostic.Message, StringComparison.Ordinal);
     }
 
     [Fact]

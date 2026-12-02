@@ -10,6 +10,8 @@ pub struct SolutionExplorerSettings {
     pub auto_reveal_entries: bool,
     pub show_error_diagnostics: bool,
     pub show_restore_status: bool,
+    pub show_project_references: bool,
+    pub show_package_references: bool,
 }
 
 impl Settings for SolutionExplorerSettings {
@@ -27,6 +29,8 @@ impl Settings for SolutionExplorerSettings {
             auto_reveal_entries: panel.auto_reveal_entries.unwrap(),
             show_error_diagnostics: panel.show_error_diagnostics.unwrap(),
             show_restore_status: panel.show_restore_status.unwrap(),
+            show_project_references: panel.show_project_references.unwrap(),
+            show_package_references: panel.show_package_references.unwrap(),
         }
     }
 }

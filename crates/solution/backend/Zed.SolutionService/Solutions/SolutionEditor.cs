@@ -41,8 +41,12 @@ public sealed class SolutionEditor
                 "The solution file could not be parsed.");
         }
 
-        var result = operation switch
+        var includeOnly = operation is "addInclude" or "removeInclude" or "renameInclude" or "moveInclude";
+        var projectBackups = includeOnly ? BackupProjectFiles(parameters) : [];
+        try
         {
+            var result = operation switch
+            {
             "createSolutionFolder" => CreateSolutionFolder(model, parameters),
             "renameSolutionFolder" => RenameSolutionFolder(model, parameters),
             "deleteSolutionFolder" => DeleteSolutionFolder(model, parameters),
@@ -76,21 +80,55 @@ public sealed class SolutionEditor
             "createPlatform" => CreateBuildDimension(model, parameters, isPlatform: true),
             "renamePlatform" => RenameBuildDimension(model, parameters, isPlatform: true),
             "deletePlatform" => DeleteBuildDimension(model, parameters, isPlatform: true),
-            _ => throw new RpcException(
-                ErrorCodes.OperationRejected,
-                $"Operation '{operation}' is not supported."),
-        };
+                _ => throw new RpcException(
+                    ErrorCodes.OperationRejected,
+                    $"Operation '{operation}' is not supported."),
+            };
 
-        await SaveAtomicallyAsync(serializer, solutionPath, model, cancellationToken)
-            .ConfigureAwait(false);
+            if (!includeOnly)
+            {
+                await SaveAtomicallyAsync(serializer, solutionPath, model, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
-        return new JsonObject
+            return new JsonObject
+            {
+                ["applied"] = true,
+                ["operation"] = operation,
+                ["reloadRequired"] = true,
+                ["details"] = result,
+            };
+        }
+        catch
         {
-            ["applied"] = true,
-            ["operation"] = operation,
-            ["reloadRequired"] = true,
-            ["details"] = result,
-        };
+            RestoreProjectFiles(projectBackups);
+            throw;
+        }
+    }
+
+    private static List<(string Path, string Contents)> BackupProjectFiles(JsonElement parameters)
+    {
+        var paths = new[] { "projectPath", "sourceProjectPath", "targetProjectPath" }
+            .Select(name => OptionalString(parameters, name))
+            .Where(path => path is not null)
+            .Select(path => Path.GetFullPath(path!))
+            .Distinct(StringComparer.Ordinal);
+        var backups = new List<(string Path, string Contents)>();
+        foreach (var path in paths)
+        {
+            backups.Add((path, File.ReadAllText(path)));
+        }
+        return backups;
+    }
+
+    private static void RestoreProjectFiles(List<(string Path, string Contents)> backups)
+    {
+        foreach (var (path, contents) in backups)
+        {
+            var temporary = path + ".zed-rollback";
+            File.WriteAllText(temporary, contents);
+            File.Move(temporary, path, overwrite: true);
+        }
     }
 
     private static JsonObject CreateSolutionFolder(SolutionModel model, JsonElement parameters)

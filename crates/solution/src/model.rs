@@ -380,6 +380,10 @@ pub struct LaunchTarget {
     pub project_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_framework: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Hash of the project file this node was built from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,

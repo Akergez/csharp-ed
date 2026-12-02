@@ -114,6 +114,10 @@ public sealed class LaunchTarget
 
     public string? TargetFramework { get; init; }
 
+    public string? Configuration { get; init; }
+
+    public string? Platform { get; init; }
+
     public required string Command { get; init; }
 
     public IReadOnlyList<string> Arguments { get; init; } = [];

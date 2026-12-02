@@ -138,6 +138,15 @@ pub enum SolutionStoreEvent {
     OperationApplied(Vec<String>),
 }
 
+#[derive(Debug, Clone)]
+struct TrashedNode {
+    path: PathBuf,
+    project_path: String,
+    logical_path: Option<String>,
+    worktree_id: Option<WorktreeId>,
+    trash_id: project::TrashId,
+}
+
 pub struct SolutionStore {
     project: Option<Entity<Project>>,
     worktree_id: Option<WorktreeId>,
@@ -155,9 +164,11 @@ pub struct SolutionStore {
     file_operation_task: Option<Task<()>>,
     roslyn_start_task: Option<Task<()>>,
     roslyn_buffer_handle: Option<project::lsp_store::OpenLspBufferHandle>,
-    pending_include: Option<Operation>,
     operation_task: Option<Task<()>>,
     last_operation_details: Option<serde_json::Value>,
+    last_trashed: Option<TrashedNode>,
+    reload_after_operation: bool,
+    restore_after_operation: bool,
     pending_reload: Option<Task<()>>,
     debounce: Duration,
     subscriptions: Vec<Subscription>,
@@ -176,6 +187,18 @@ impl SolutionStore {
         cx: &mut Context<Self>,
     ) -> Self {
         let roslyn = Arc::new(LspRoslynClient::new(project.clone(), worktree_id));
+        Self::with_roslyn(project, worktree_id, backend, roslyn, cx)
+    }
+
+    /// Creates a store attached to a worktree with an explicit Roslyn client.
+    /// Tests use this to observe the restart path without a language server.
+    fn with_roslyn(
+        project: Entity<Project>,
+        worktree_id: WorktreeId,
+        backend: Arc<dyn SolutionBackend>,
+        roslyn: Arc<dyn RoslynClient>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut store = Self {
             project: Some(project.clone()),
             worktree_id: Some(worktree_id),
@@ -193,9 +216,11 @@ impl SolutionStore {
             file_operation_task: None,
             roslyn_start_task: None,
             roslyn_buffer_handle: None,
-            pending_include: None,
             operation_task: None,
             last_operation_details: None,
+            last_trashed: None,
+            reload_after_operation: false,
+            restore_after_operation: false,
             pending_reload: None,
             debounce: DEFAULT_DEBOUNCE,
             subscriptions: Vec::new(),
@@ -243,9 +268,11 @@ impl SolutionStore {
             file_operation_task: None,
             roslyn_start_task: None,
             roslyn_buffer_handle: None,
-            pending_include: None,
             operation_task: None,
             last_operation_details: None,
+            last_trashed: None,
+            reload_after_operation: false,
+            restore_after_operation: false,
             pending_reload: None,
             debounce: DEFAULT_DEBOUNCE,
             subscriptions: Vec::new(),
@@ -393,6 +420,10 @@ impl SolutionStore {
 
     /// Loads the currently selected solution through the backend.
     pub fn load(&mut self, cx: &mut Context<Self>) {
+        if self.file_operation_in_flight {
+            self.reload_after_operation = true;
+            return;
+        }
         let Some(path) = self.coordinator.selected_solution().map(Path::to_path_buf) else {
             self.coordinator.no_solution();
             cx.emit(SolutionStoreEvent::StateChanged);
@@ -450,6 +481,10 @@ impl SolutionStore {
 
     /// Reloads the current solution without changing the selection.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.file_operation_in_flight {
+            self.reload_after_operation = true;
+            return;
+        }
         if self.coordinator.selected_solution().is_none() {
             return;
         }
@@ -492,6 +527,13 @@ impl SolutionStore {
                     if let Some(action) = this.coordinator.on_snapshot_loaded() {
                         this.dispatch_roslyn_action(action, cx);
                     }
+                    if matches!(this.coordinator.state(), SolutionState::RoslynUnavailable) {
+                        // A solution loaded before any C# file existed cannot start
+                        // Roslyn. Retry on every later load so the first document
+                        // created or added to the worktree is picked up without
+                        // reopening the panel.
+                        this.start_roslyn(cx);
+                    }
                     // A reload that found no changed project file is still a
                     // successful load, but the tree did not change.
                     if unchanged {
@@ -507,6 +549,11 @@ impl SolutionStore {
                     cx.emit(SolutionStoreEvent::OperationFailed(error.to_string()));
                 }
             }
+            if this.restore_after_operation && !this.file_operation_in_flight {
+                this.restore_after_operation = false;
+                let action = this.coordinator.on_restore_requested();
+                this.dispatch_roslyn_action(action, cx);
+            }
             cx.emit(SolutionStoreEvent::StateChanged);
             cx.notify();
         });
@@ -519,6 +566,13 @@ impl SolutionStore {
     /// the resulting LSP registration alive for as long as the store exists.
     pub fn start_roslyn(&mut self, cx: &mut Context<Self>) {
         if self.roslyn.is_available(cx) {
+            return;
+        }
+        if self
+            .roslyn_start_task
+            .as_ref()
+            .is_some_and(|task| !task.is_ready())
+        {
             return;
         }
         let (Some(project), Some(worktree_id)) = (self.project.clone(), self.worktree_id) else {
@@ -623,6 +677,10 @@ impl SolutionStore {
     }
 
     fn dispatch_roslyn_action(&mut self, action: RoslynAction, cx: &mut Context<Self>) {
+        if self.file_operation_in_flight && matches!(action, RoslynAction::RestoreSolution) {
+            self.restore_after_operation = true;
+            return;
+        }
         match action {
             RoslynAction::OpenSolution(path) => {
                 let roslyn = self.roslyn.clone();
@@ -747,105 +805,269 @@ impl SolutionStore {
         }
     }
 
-    /// Creates a file through `Project`/`Fs` and then syncs the project file.
-    /// The physical operation goes through the worktree so watchers, open
-    /// buffers and LSP see it; the backend only edits the project's item list.
-    pub fn create_solution_file(
-        &mut self,
-        path: PathBuf,
-        is_directory: bool,
-        project_path: String,
-        logical_path: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.file_operation_in_flight {
-            self.fail_file_operation(
-                "another file operation is still running; wait for it to finish".to_string(),
-                cx,
-            );
-            return;
-        }
-        self.pending_include = Some(Operation::AddInclude {
-            path: path.clone(),
-            project_path,
-            logical_path,
-        });
-        self.create_file(path, is_directory, cx);
+    /// Runs both validation passes before the physical write, then coordinates
+    /// the include edit and physical compensation as one writer operation.
+    pub fn apply_file_operation(&mut self, operation: Operation, cx: &mut Context<Self>) -> bool {
+        let Some(include) = Self::include_operation(&operation) else {
+            return self.apply_operation(operation, cx);
+        };
+        let request = PhysicalRequest::Operation(operation.clone());
+        self.start_coordinated_file_operation(operation, include, request, cx)
     }
 
-    /// Renames through `Project`/`Fs` and updates the matching project entry.
-    pub fn rename_solution_node(
-        &mut self,
-        from: PathBuf,
-        to: PathBuf,
-        project_path: String,
-        is_directory: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.file_operation_in_flight {
-            self.fail_file_operation(
-                "another file operation is still running; wait for it to finish".to_string(),
-                cx,
-            );
-            return;
+    fn include_operation(operation: &Operation) -> Option<Option<Operation>> {
+        match operation {
+            Operation::CreateFile {
+                parent,
+                path,
+                project_path,
+                ..
+            } => Some(Some(Operation::AddInclude {
+                parent: parent.clone(),
+                path: path.clone(),
+                project_path: project_path.clone(),
+                logical_path: None,
+            })),
+            Operation::CreateFolder { .. } => Some(None),
+            Operation::RenameNode {
+                target,
+                from,
+                to,
+                project_path,
+            } => Some(Some(Operation::RenameInclude {
+                target: target.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                project_path: project_path.clone(),
+                is_directory: from.is_dir(),
+            })),
+            Operation::DeleteNode {
+                target,
+                path,
+                project_path,
+            } => Some(Some(Operation::RemoveInclude {
+                target: target.clone(),
+                path: path.clone(),
+                project_path: project_path.clone(),
+            })),
+            Operation::MoveNode {
+                target,
+                destination,
+                from,
+                to,
+                source_project,
+                target_project,
+                logical_path,
+            } => Some(Some(Operation::MoveInclude {
+                target: target.clone(),
+                destination: destination.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                source_project: source_project.clone(),
+                target_project: target_project.clone(),
+                logical_path: logical_path.clone(),
+            })),
+            _ => None,
         }
-        self.pending_include = Some(Operation::RenameInclude {
-            from: from.clone(),
-            to: to.clone(),
-            project_path,
-            is_directory,
-        });
-        self.rename_file(from, to, cx);
     }
 
-    /// Deletes through the worktree's trash and then removes the project entry.
-    pub fn delete_solution_node(
-        &mut self,
-        path: PathBuf,
-        is_directory: bool,
-        project_path: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.file_operation_in_flight {
-            self.fail_file_operation(
-                "another file operation is still running; wait for it to finish".to_string(),
-                cx,
-            );
-            return;
+    fn validated_plan(&self, operation: Operation) -> Result<OperationPlan, String> {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| "no solution is loaded".to_string())?;
+        let mut fingerprints = Vec::new();
+        for project_path in operation.project_paths() {
+            let path = PathBuf::from(project_path);
+            if !is_within(&snapshot.root_directory, &path) {
+                return Err(format!("{} is outside the solution", path.display()));
+            }
+            let expected = snapshot
+                .all_projects()
+                .find(|project| project.physical_path.as_ref() == Some(&path))
+                .and_then(|project| project.fingerprint.clone())
+                .unwrap_or_else(|| fingerprint_files([path.as_path()]));
+            fingerprints.push((path, expected));
         }
-        self.pending_include = Some(Operation::RemoveInclude {
-            path: path.clone(),
-            project_path,
-        });
-        self.delete_file(path, is_directory, cx);
+        let plan = OperationPlan {
+            generation: snapshot.generation(),
+            fingerprints,
+            operation,
+        };
+        snapshot
+            .preflight(&snapshot.root_directory, &plan)
+            .map_err(|error| format!("operation rejected: {error}"))?;
+        Ok(plan)
     }
 
-    /// Moves a file between projects through the worktree and updates both
-    /// project item lists afterwards.
-    pub fn move_solution_node(
+    fn start_coordinated_file_operation(
         &mut self,
-        from: PathBuf,
-        to: PathBuf,
-        source_project: String,
-        target_project: String,
-        logical_path: Option<String>,
+        operation: Operation,
+        include: Option<Operation>,
+        request: PhysicalRequest,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.file_operation_in_flight {
             self.fail_file_operation(
                 "another file operation is still running; wait for it to finish".to_string(),
                 cx,
             );
-            return;
+            return false;
         }
-        self.pending_include = Some(Operation::MoveInclude {
-            from: from.clone(),
-            to: to.clone(),
-            source_project,
-            target_project,
-            logical_path,
-        });
-        self.rename_file(from, to, cx);
+        match self.validated_plan(operation) {
+            Ok(_) => {}
+            Err(error) => {
+                self.fail_file_operation(error, cx);
+                return false;
+            }
+        };
+        let include_plan = match include
+            .map(|include| self.validated_plan(include))
+            .transpose()
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.fail_file_operation(error, cx);
+                return false;
+            }
+        };
+        let Some(project) = self.project.clone() else {
+            self.fail_file_operation("no local project is available".to_string(), cx);
+            return false;
+        };
+
+        self.file_operation_in_flight = true;
+        self.last_error = None;
+        self.reload_after_operation = false;
+        let restoring = matches!(request, PhysicalRequest::Restore(_));
+        let backend = self.backend.clone();
+        self.operation_task = Some(cx.spawn(async move |this, cx| {
+            let physical = perform_physical_request(&project, &request, cx).await;
+            let change = match physical {
+                Ok(change) => change,
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.operation_task = None;
+                        this.file_operation_in_flight = false;
+                        this.fail_file_operation(format!("file operation failed: {error:#}"), cx);
+                        this.reload_after_mutation(cx);
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            let physical_step = change.description();
+            let outcome = match &include_plan {
+                Some(plan) => backend.apply_operation(plan.to_json()).await,
+                None => Ok(crate::session::OperationOutcome {
+                    applied: true,
+                    reload_required: true,
+                    details: serde_json::json!({}),
+                    steps: Vec::new(),
+                }),
+            };
+            let mut recovered_trash = None;
+            let failure = match outcome {
+                Ok(outcome) => {
+                    let steps = outcome.steps;
+                    let details = outcome.details;
+                    this.update(cx, |this, cx| {
+                        this.operation_task = None;
+                        this.file_operation_in_flight = false;
+                        this.reload_after_operation = false;
+                        this.last_operation_details = Some(details);
+                        if restoring {
+                            this.last_trashed = None;
+                        } else if let PhysicalChange::Trashed(trashed) = &change {
+                            this.last_trashed = Some(trashed.clone());
+                        }
+                        let mut messages = vec![physical_step.clone()];
+                        messages.extend(steps);
+                        cx.emit(SolutionStoreEvent::OperationApplied(messages));
+                        this.reload_after_mutation(cx);
+                    })
+                    .ok();
+                    return;
+                }
+                Err(error) => error.to_string(),
+            };
+
+            let compensation = match compensate_physical_change(&project, &change, cx).await {
+                Ok(trash) => {
+                    recovered_trash = trash;
+                    "physical change was rolled back".to_string()
+                }
+                Err(error) => format!("physical rollback failed: {error:#}"),
+            };
+            this.update(cx, |this, cx| {
+                this.operation_task = None;
+                this.file_operation_in_flight = false;
+                this.reload_after_operation = false;
+                if restoring {
+                    this.last_trashed = recovered_trash;
+                }
+                let messages = vec![
+                    physical_step,
+                    format!("project update failed: {failure}"),
+                    compensation.clone(),
+                ];
+                this.last_operation_details = Some(serde_json::json!({
+                    "success": false,
+                    "steps": messages,
+                }));
+                cx.emit(SolutionStoreEvent::OperationApplied(messages));
+                this.fail_file_operation(
+                    format!("solution operation failed: {failure}; {compensation}"),
+                    cx,
+                );
+                this.reload_after_mutation(cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+        true
+    }
+
+    pub fn can_restore_trashed(&self) -> bool {
+        self.last_trashed.is_some()
+    }
+
+    pub fn restore_last_trashed(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(trashed) = self.last_trashed.clone() else {
+            self.fail_file_operation(
+                "there is no recently deleted item to restore".to_string(),
+                cx,
+            );
+            return false;
+        };
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.fail_file_operation("no solution is loaded".to_string(), cx);
+            return false;
+        };
+        let project_path = PathBuf::from(&trashed.project_path);
+        let Some(project_node) = snapshot
+            .all_projects()
+            .find(|project| project.physical_path.as_ref() == Some(&project_path))
+        else {
+            self.fail_file_operation(
+                "the deleted item's project is no longer loaded".to_string(),
+                cx,
+            );
+            return false;
+        };
+        let include = Operation::AddInclude {
+            parent: project_node.id.clone(),
+            path: trashed.path.clone(),
+            project_path: trashed.project_path.clone(),
+            logical_path: trashed.logical_path.clone(),
+        };
+        self.start_coordinated_file_operation(
+            include.clone(),
+            Some(include),
+            PhysicalRequest::Restore(trashed),
+            cx,
+        )
     }
 
     /// Creates a file or directory through the worktree when the path belongs to
@@ -950,7 +1172,7 @@ impl SolutionStore {
         self.track_file_change(task, cx);
     }
 
-    pub fn delete_file(&mut self, path: PathBuf, is_directory: bool, cx: &mut Context<Self>) {
+    pub fn delete_file(&mut self, path: PathBuf, _is_directory: bool, cx: &mut Context<Self>) {
         if !self.begin_file_operation(cx) {
             return;
         }
@@ -974,8 +1196,8 @@ impl SolutionStore {
                     );
                     return;
                 };
-                match project.update(cx, |project, cx| project.delete_entry(entry_id, cx)) {
-                    Some(task) => cx.spawn(async move |_, _| task.await),
+                match project.update(cx, |project, cx| project.trash_entry(entry_id, cx)) {
+                    Some(task) => cx.spawn(async move |_, _| task.await.map(|_| ())),
                     None => {
                         self.fail_file_operation(
                             format!("{} is not a project entry", path.display()),
@@ -988,15 +1210,15 @@ impl SolutionStore {
             None => {
                 let fs = project.read(cx).fs().clone();
                 cx.background_executor().spawn(async move {
-                    let options = RemoveOptions {
-                        recursive: false,
-                        ignore_if_not_exists: false,
-                    };
-                    if is_directory {
-                        fs.remove_dir(&path, options).await
-                    } else {
-                        fs.remove_file(&path, options).await
-                    }
+                    fs.trash(
+                        &path,
+                        RemoveOptions {
+                            recursive: true,
+                            ignore_if_not_exists: false,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
                 })
             }
         };
@@ -1022,21 +1244,64 @@ impl SolutionStore {
             let _ = this.update(cx, |this, cx| {
                 this.file_operation_in_flight = false;
                 match result {
-                    Ok(()) => {
-                        if let Some(operation) = this.pending_include.take() {
-                            if !this.apply_operation(operation, cx) {
-                                this.reload_after_mutation(cx);
-                            }
-                        } else {
-                            this.reload_after_mutation(cx);
-                        }
-                    }
+                    Ok(()) => this.reload_after_mutation(cx),
                     Err(error) => {
                         this.fail_file_operation(format!("file operation failed: {error:#}"), cx)
                     }
                 }
             });
         }));
+    }
+
+    pub fn restore_with_sources(
+        &mut self,
+        path: Option<PathBuf>,
+        sources: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.file_operation_in_flight {
+            self.fail_file_operation(
+                "another solution operation is still running; wait for it to finish".to_string(),
+                cx,
+            );
+            return false;
+        }
+        self.file_operation_in_flight = true;
+        self.last_error = None;
+        let backend = self.backend.clone();
+        self.operation_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = backend.restore_with_sources(path, sources).await;
+            this.update(cx, |this, cx| {
+                this.operation_task = None;
+                this.file_operation_in_flight = false;
+                match outcome {
+                    Ok(outcome) if outcome.success => {
+                        cx.emit(SolutionStoreEvent::OperationApplied(vec![
+                            "dependencies restored".to_string(),
+                        ]));
+                    }
+                    Ok(outcome) => {
+                        let message = if outcome.timed_out {
+                            "dotnet restore timed out".to_string()
+                        } else {
+                            format!(
+                                "restore failed with exit code {:?}: {}",
+                                outcome.exit_code,
+                                outcome.output.lines().next().unwrap_or_default()
+                            )
+                        };
+                        this.fail_file_operation(message, cx);
+                    }
+                    Err(error) => {
+                        this.fail_file_operation(format!("restore failed: {error}"), cx);
+                    }
+                }
+                this.reload_after_mutation(cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+        true
     }
 
     /// Reloads the model from disk after a write and asks Roslyn to reopen the
@@ -1048,7 +1313,6 @@ impl SolutionStore {
     }
 
     fn fail_file_operation(&mut self, message: String, cx: &mut Context<Self>) {
-        self.pending_include = None;
         self.last_error = Some(message.clone());
         cx.emit(SolutionStoreEvent::OperationFailed(message));
         cx.notify();
@@ -1271,6 +1535,283 @@ impl SolutionStore {
     }
 }
 
+enum PhysicalRequest {
+    Operation(Operation),
+    Restore(TrashedNode),
+}
+
+enum PhysicalChange {
+    Created { path: PathBuf, is_directory: bool },
+    Renamed { from: PathBuf, to: PathBuf },
+    Trashed(TrashedNode),
+    Restored(TrashedNode),
+}
+
+impl PhysicalChange {
+    fn description(&self) -> String {
+        match self {
+            Self::Created { path, .. } => format!("created {}", path.display()),
+            Self::Renamed { from, to } => {
+                format!("renamed {} to {}", from.display(), to.display())
+            }
+            Self::Trashed(trashed) => format!("moved {} to trash", trashed.path.display()),
+            Self::Restored(trashed) => format!("restored {}", trashed.path.display()),
+        }
+    }
+}
+
+async fn perform_physical_request(
+    project: &Entity<Project>,
+    request: &PhysicalRequest,
+    cx: &mut AsyncApp,
+) -> Result<PhysicalChange> {
+    match request {
+        PhysicalRequest::Restore(trashed) => {
+            restore_trashed(project, trashed, cx).await?;
+            Ok(PhysicalChange::Restored(trashed.clone()))
+        }
+        PhysicalRequest::Operation(Operation::CreateFile { path, .. }) => {
+            create_physical(project, path, false, cx).await?;
+            Ok(PhysicalChange::Created {
+                path: path.clone(),
+                is_directory: false,
+            })
+        }
+        PhysicalRequest::Operation(Operation::CreateFolder { path, .. }) => {
+            create_physical(project, path, true, cx).await?;
+            Ok(PhysicalChange::Created {
+                path: path.clone(),
+                is_directory: true,
+            })
+        }
+        PhysicalRequest::Operation(Operation::RenameNode { from, to, .. })
+        | PhysicalRequest::Operation(Operation::MoveNode { from, to, .. }) => {
+            rename_physical(project, from, to, cx).await?;
+            Ok(PhysicalChange::Renamed {
+                from: from.clone(),
+                to: to.clone(),
+            })
+        }
+        PhysicalRequest::Operation(Operation::DeleteNode {
+            path, project_path, ..
+        }) => {
+            let trashed = trash_physical(project, path, project_path.clone(), None, cx).await?;
+            Ok(PhysicalChange::Trashed(trashed))
+        }
+        PhysicalRequest::Operation(operation) => Err(anyhow::anyhow!(
+            "unsupported physical operation {}",
+            operation.wire_name()
+        )),
+    }
+}
+
+async fn create_physical(
+    project: &Entity<Project>,
+    path: &Path,
+    is_directory: bool,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let (project_path, fs) = project.read_with(cx, |project, cx| {
+        (
+            project.project_path_for_absolute_path(path, cx),
+            project.fs().clone(),
+        )
+    });
+    if fs.metadata(path).await?.is_some() {
+        anyhow::bail!(
+            "{} already exists; refusing to overwrite it",
+            path.display()
+        );
+    }
+    if let Some(project_path) = project_path {
+        project
+            .update(cx, |project, cx| {
+                project.create_entry(project_path, is_directory, cx)
+            })
+            .await?;
+    } else if is_directory {
+        fs.create_dir(path).await?;
+    } else {
+        fs.create_file(path, CreateOptions::default()).await?;
+    }
+    Ok(())
+}
+
+async fn rename_physical(
+    project: &Entity<Project>,
+    from: &Path,
+    to: &Path,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let (from_project_path, to_project_path, fs) = project.read_with(cx, |project, cx| {
+        (
+            project.project_path_for_absolute_path(from, cx),
+            project.project_path_for_absolute_path(to, cx),
+            project.fs().clone(),
+        )
+    });
+    if fs.metadata(to).await?.is_some() {
+        anyhow::bail!("{} already exists; refusing to overwrite it", to.display());
+    }
+    if let (Some(from_project_path), Some(to_project_path)) = (from_project_path, to_project_path) {
+        let entry_id = project.read_with(cx, |project, cx| {
+            project
+                .entry_for_path(&from_project_path, cx)
+                .map(|entry| entry.id)
+        });
+        let entry_id = entry_id
+            .ok_or_else(|| anyhow::anyhow!("{} is not a tracked project entry", from.display()))?;
+        project
+            .update(cx, |project, cx| {
+                project.rename_entry(entry_id, to_project_path, cx)
+            })
+            .await?;
+    } else {
+        fs.rename(
+            from,
+            to,
+            RenameOptions {
+                overwrite: false,
+                create_parents: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn trash_physical(
+    project: &Entity<Project>,
+    path: &Path,
+    project_path: String,
+    logical_path: Option<String>,
+    cx: &mut AsyncApp,
+) -> Result<TrashedNode> {
+    let (entry_path, fs) = project.read_with(cx, |project, cx| {
+        (
+            project.project_path_for_absolute_path(path, cx),
+            project.fs().clone(),
+        )
+    });
+    let (worktree_id, trash_id) = if let Some(entry_path) = entry_path {
+        let worktree_id = entry_path.worktree_id;
+        let task = project.update(cx, |project, cx| project.trash_file(entry_path, cx));
+        let task =
+            task.ok_or_else(|| anyhow::anyhow!("{} is not a project entry", path.display()))?;
+        (Some(worktree_id), task.await?)
+    } else {
+        let trash_id = fs
+            .trash(
+                path,
+                RemoveOptions {
+                    recursive: true,
+                    ignore_if_not_exists: false,
+                },
+            )
+            .await?;
+        (None, trash_id)
+    };
+    Ok(TrashedNode {
+        path: path.to_path_buf(),
+        project_path,
+        logical_path,
+        worktree_id,
+        trash_id,
+    })
+}
+
+async fn restore_trashed(
+    project: &Entity<Project>,
+    trashed: &TrashedNode,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    if let Some(worktree_id) = trashed.worktree_id {
+        let restored = project
+            .update(cx, |project, cx| {
+                project.restore_entry(worktree_id, trashed.trash_id, cx)
+            })
+            .await?;
+        let restored = project.read_with(cx, |project, cx| {
+            project
+                .absolute_path(&restored, cx)
+                .ok_or_else(|| anyhow::anyhow!("restored path is no longer in the worktree"))
+        })?;
+        anyhow::ensure!(
+            restored == trashed.path,
+            "restored path changed; reload the solution"
+        );
+    } else {
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let restored = fs.restore(trashed.trash_id).await?;
+        anyhow::ensure!(
+            restored == trashed.path,
+            "restored path changed; reload the solution"
+        );
+    }
+    Ok(())
+}
+
+async fn compensate_physical_change(
+    project: &Entity<Project>,
+    change: &PhysicalChange,
+    cx: &mut AsyncApp,
+) -> Result<Option<TrashedNode>> {
+    match change {
+        PhysicalChange::Created { path, is_directory } => {
+            let (project_path, fs) = project.read_with(cx, |project, cx| {
+                (
+                    project.project_path_for_absolute_path(path, cx),
+                    project.fs().clone(),
+                )
+            });
+            if let Some(project_path) = project_path {
+                let task = project.update(cx, |project, cx| project.delete_file(project_path, cx));
+                let task = task.ok_or_else(|| {
+                    anyhow::anyhow!("{} is not a project entry during rollback", path.display())
+                })?;
+                task.await?;
+            } else if *is_directory {
+                fs.remove_dir(
+                    path,
+                    RemoveOptions {
+                        recursive: true,
+                        ignore_if_not_exists: true,
+                    },
+                )
+                .await?;
+            } else {
+                fs.remove_file(
+                    path,
+                    RemoveOptions {
+                        recursive: false,
+                        ignore_if_not_exists: true,
+                    },
+                )
+                .await?;
+            }
+            Ok(None)
+        }
+        PhysicalChange::Renamed { from, to } => {
+            rename_physical(project, to, from, cx).await?;
+            Ok(None)
+        }
+        PhysicalChange::Trashed(trashed) => {
+            restore_trashed(project, trashed, cx).await?;
+            Ok(None)
+        }
+        PhysicalChange::Restored(trashed) => trash_physical(
+            project,
+            &trashed.path,
+            trashed.project_path.clone(),
+            trashed.logical_path.clone(),
+            cx,
+        )
+        .await
+        .map(Some),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1312,7 +1853,7 @@ mod tests {
                 .id()
         });
 
-        let backend = Arc::new(FakeBackend::with_snapshot_root("App", "/root"));
+        let backend = Arc::new(FakeBackend::with_file_snapshot("/root"));
         let store = cx.new(|cx| {
             SolutionStore::new(
                 project.clone(),
@@ -1328,11 +1869,13 @@ mod tests {
         cx.run_until_parked();
 
         store.update(cx, |store, cx| {
-            store.create_solution_file(
-                PathBuf::from("/root/App/New.cs"),
-                false,
-                "/root/App/App.csproj".to_string(),
-                None,
+            store.apply_file_operation(
+                Operation::CreateFile {
+                    parent: NodeId::new("proj:app"),
+                    path: PathBuf::from("/root/App/New.cs"),
+                    name: "New.cs".to_string(),
+                    project_path: "/root/App/App.csproj".to_string(),
+                },
                 cx,
             );
         });
@@ -1351,6 +1894,160 @@ mod tests {
                 .any(|plan| plan["operation"] == "addInclude"),
             "the project file must be synced after the worktree operation: {operations:?}"
         );
+    }
+
+    #[gpui::test]
+    async fn invalid_file_paths_are_rejected_before_physical_writes(cx: &mut TestAppContext) {
+        let (fs, _, backend, store) = file_operation_fixture(cx).await;
+        let applied = store.update(cx, |store, cx| {
+            store.apply_file_operation(
+                Operation::CreateFile {
+                    parent: NodeId::new("proj:app"),
+                    path: PathBuf::from("/root/../Outside.cs"),
+                    name: "Outside.cs".to_string(),
+                    project_path: "/root/App/App.csproj".to_string(),
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        assert!(!applied);
+        assert!(backend.operations.lock().unwrap().is_empty());
+        assert!(fs.load(Path::new("/Outside.cs")).await.is_err());
+        assert!(store.read_with(cx, |store, _| {
+            store
+                .last_error()
+                .is_some_and(|error| error.contains("outside the solution"))
+        }));
+    }
+
+    #[gpui::test]
+    async fn failed_include_rolls_back_the_physical_create(cx: &mut TestAppContext) {
+        let (fs, _, backend, store) = file_operation_fixture(cx).await;
+        backend
+            .fail_operation_names
+            .lock()
+            .unwrap()
+            .push("addInclude".to_string());
+        let applied = store.update(cx, |store, cx| {
+            store.apply_file_operation(
+                Operation::CreateFile {
+                    parent: NodeId::new("proj:app"),
+                    path: PathBuf::from("/root/App/New.cs"),
+                    name: "New.cs".to_string(),
+                    project_path: "/root/App/App.csproj".to_string(),
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        assert!(applied);
+        assert!(fs.load(Path::new("/root/App/New.cs")).await.is_err());
+        assert_eq!(backend.operations.lock().unwrap().len(), 1);
+        assert!(store.read_with(cx, |store, _| {
+            store.last_error().is_some_and(|error| {
+                error.contains("injected operation failure")
+                    && error.contains("physical change was rolled back")
+            }) && !store.operation_in_flight()
+        }));
+    }
+
+    #[gpui::test]
+    async fn roslyn_restarts_when_the_first_csharp_file_appears(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/root",
+            json!({
+                "App.sln": "",
+                "App": { "App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />" }
+            }),
+        )
+        .await;
+        let project = project::Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("project has one worktree")
+                .read(cx)
+                .id()
+        });
+
+        let backend = Arc::new(
+            FakeBackend::with_file_snapshot("/root")
+                .with_reload(snapshot_with_projects(&[("app", "hash-a")])),
+        );
+        let roslyn = Arc::new(FakeRoslyn::default());
+        let store = cx.new(|cx| {
+            SolutionStore::with_roslyn(project.clone(), worktree_id, backend, roslyn, cx)
+        });
+        store.update(cx, |store, cx| {
+            store.select_solution(PathBuf::from("/root/App.sln"), cx);
+            store.load(cx);
+        });
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.state(), &SolutionState::RoslynUnavailable);
+            assert!(
+                store.roslyn_start_task.is_none(),
+                "nothing to open without a C# document"
+            );
+        });
+
+        fs.insert_tree("/root/App", json!({ "New.cs": "class New {}" }))
+            .await;
+        cx.run_until_parked();
+        store.update(cx, |store, cx| store.reload(cx));
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.roslyn_start_task.is_some(),
+                "the first C# document must retry Roslyn startup"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn delete_uses_real_trash_and_undo_restores_the_file(cx: &mut TestAppContext) {
+        let (fs, _, backend, store) = file_operation_fixture(cx).await;
+        let applied = store.update(cx, |store, cx| {
+            store.apply_file_operation(
+                Operation::DeleteNode {
+                    target: NodeId::new("doc:program"),
+                    path: PathBuf::from("/root/App/Program.cs"),
+                    project_path: "/root/App/App.csproj".to_string(),
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        assert!(applied);
+        assert!(fs.load(Path::new("/root/App/Program.cs")).await.is_err());
+        assert!(store.read_with(cx, |store, _| store.can_restore_trashed()));
+
+        let restored = store.update(cx, |store, cx| store.restore_last_trashed(cx));
+        cx.run_until_parked();
+        assert!(restored);
+        assert_eq!(
+            fs.load(Path::new("/root/App/Program.cs"))
+                .await
+                .expect("restored file"),
+            "class Program {}"
+        );
+        assert!(!store.read_with(cx, |store, _| store.can_restore_trashed()));
+        let operations = backend.operations.lock().unwrap();
+        assert_eq!(operations[0]["operation"], "removeInclude");
+        assert_eq!(operations[1]["operation"], "addInclude");
     }
 
     #[gpui::test]
@@ -1500,6 +2197,41 @@ mod tests {
     }
 
     impl FakeBackend {
+        fn with_file_snapshot(root: &str) -> Self {
+            let snapshot = SolutionSnapshot::parse(
+                &serde_json::to_vec(&json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "generation": 1,
+                    "solutionPath": format!("{root}/App.sln"),
+                    "name": "App",
+                    "format": "sln",
+                    "rootDirectory": root,
+                    "fingerprint": "abc",
+                    "projects": [{
+                        "id": "proj:app",
+                        "kind": "project",
+                        "name": "App",
+                        "physicalPath": format!("{root}/App/App.csproj"),
+                        "capabilities": ["addFile", "rename", "delete", "move", "update"],
+                        "children": [{
+                            "id": "doc:program",
+                            "kind": "document",
+                            "name": "Program.cs",
+                            "physicalPath": format!("{root}/App/Program.cs"),
+                            "capabilities": ["open", "rename", "delete", "move"],
+                            "children": [],
+                        }],
+                    }],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            Self {
+                snapshots: Mutex::new(VecDeque::from([LoadOutcome::Applied(Arc::new(snapshot))])),
+                ..Self::default()
+            }
+        }
+
         fn with_snapshot(name: &str) -> Self {
             Self::with_snapshot_root(name, "/repo")
         }
@@ -1646,6 +2378,56 @@ mod tests {
                 })
             })
         }
+    }
+
+    async fn file_operation_fixture(
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<project::FakeFs>,
+        Entity<Project>,
+        Arc<FakeBackend>,
+        Entity<SolutionStore>,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/root",
+            json!({
+                "App.sln": "",
+                "App": {
+                    "App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />",
+                    "Program.cs": "class Program {}",
+                }
+            }),
+        )
+        .await;
+        let project = project::Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("project has one worktree")
+                .read(cx)
+                .id()
+        });
+        let backend = Arc::new(FakeBackend::with_file_snapshot("/root"));
+        let store = cx.new(|cx| {
+            SolutionStore::new(
+                project.clone(),
+                worktree_id,
+                backend.clone() as Arc<dyn SolutionBackend>,
+                cx,
+            )
+        });
+        store.update(cx, |store, cx| {
+            store.select_solution(PathBuf::from("/root/App.sln"), cx);
+            store.load(cx);
+        });
+        cx.run_until_parked();
+        (fs, project, backend, store)
     }
 
     fn solution() -> PathBuf {

@@ -885,7 +885,7 @@
     // Default width of the Solution Explorer.
     "default_width": 300,
     // Where to dock the Solution Explorer. Can be 'left' or 'right'.
-    "dock": "right",
+    "dock": "left",
     // Whether the Solution Explorer should open on startup.
     "starts_open": false,
     // Whether to reveal the active document automatically when the model changes.
@@ -893,7 +893,11 @@
     // Whether to mark projects that failed to load or contain diagnostics.
     "show_error_diagnostics": true,
     // Whether to show restore progress and status.
-    "show_restore_status": true
+    "show_restore_status": true,
+    // Whether to show project references in the tree.
+    "show_project_references": false,
+    // Whether to show NuGet package references in the tree.
+    "show_package_references": false
   },
   "project_panel": {
     // Whether to show the project panel button in the status bar

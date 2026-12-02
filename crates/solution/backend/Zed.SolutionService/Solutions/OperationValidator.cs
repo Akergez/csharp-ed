@@ -40,10 +40,10 @@ public static class OperationValidator
             ["addPackage"] = "update",
             ["removePackage"] = "update",
             ["restoreFile"] = "addFile",
-            ["addInclude"] = null,
-            ["removeInclude"] = null,
-            ["renameInclude"] = null,
-            ["moveInclude"] = null,
+            ["addInclude"] = "addFile",
+            ["removeInclude"] = "delete",
+            ["renameInclude"] = "rename",
+            ["moveInclude"] = "move",
         };
 
     public static void Validate(
@@ -82,7 +82,8 @@ public static class OperationValidator
         var nodes = Flatten(snapshot)
             .GroupBy(node => node.Id)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
-        foreach (var target in OptionalStrings(parameters, "targetIds"))
+        var targetIds = OptionalStrings(parameters, "targetIds");
+        foreach (var target in targetIds)
         {
             if (!nodes.TryGetValue(target, out var node))
             {
@@ -91,12 +92,17 @@ public static class OperationValidator
                     $"Target '{target}' is not part of the loaded solution.");
             }
 
-            if (requiredCapability is not null
-                && !node.Capabilities.Contains(requiredCapability, StringComparer.Ordinal))
+            var targetCapability = operation is "move" or "moveInclude"
+                && targetIds.Count > 1
+                && target == targetIds[1]
+                ? "addFile"
+                : requiredCapability;
+            if (targetCapability is not null
+                && !node.Capabilities.Contains(targetCapability, StringComparer.Ordinal))
             {
                 throw new RpcException(
                     ErrorCodes.OperationRejected,
-                    $"Target '{target}' does not support '{requiredCapability}'.");
+                    $"Target '{target}' does not support '{targetCapability}'.");
             }
         }
 
@@ -111,6 +117,7 @@ public static class OperationValidator
         }
 
         ValidateProjectPaths(snapshot, parameters);
+        ValidateFileOperationPaths(snapshot, parameters, operation, nodes, targetIds);
 
         if (parameters.TryGetProperty("paths", out var paths)
             && paths.ValueKind == JsonValueKind.Array)
@@ -178,6 +185,88 @@ public static class OperationValidator
                     ErrorCodes.OperationRejected,
                     $"Project path '{fullPath}' is not a C# project.");
             }
+        }
+    }
+
+    private static void ValidateFileOperationPaths(
+        SolutionSnapshot snapshot,
+        JsonElement parameters,
+        string operation,
+        IReadOnlyDictionary<string, SolutionNode> nodes,
+        IReadOnlyList<string> targetIds)
+    {
+        if (operation is not ("createFile" or "createFolder" or "rename" or "delete" or "move"
+            or "addInclude" or "removeInclude" or "renameInclude" or "moveInclude"))
+        {
+            return;
+        }
+
+        foreach (var name in new[] { "path", "from", "to" })
+        {
+            if (OptionalString(parameters, name) is not { } path)
+            {
+                continue;
+            }
+
+            var fullPath = Path.GetFullPath(path);
+            if (!IsWithin(snapshot.RootDirectory, fullPath))
+            {
+                throw new RpcException(
+                    ErrorCodes.OperationRejected,
+                    $"Path '{fullPath}' is outside the solution.");
+            }
+        }
+
+        var projects = nodes.Values
+            .Where(node => node.Kind == SolutionNodeKind.Project && node.PhysicalPath is not null)
+            .Select(node => Path.GetFullPath(node.PhysicalPath!))
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var name in new[] { "projectPath", "sourceProjectPath", "targetProjectPath" })
+        {
+            if (OptionalString(parameters, name) is not { } projectPath)
+            {
+                continue;
+            }
+
+            var fullPath = Path.GetFullPath(projectPath);
+            if (!IsWithin(snapshot.RootDirectory, fullPath) || !projects.Contains(fullPath))
+            {
+                throw new RpcException(
+                    ErrorCodes.OperationRejected,
+                    $"Project '{fullPath}' is not part of the loaded solution.");
+            }
+        }
+
+        if (targetIds.Count == 0 || !nodes.TryGetValue(targetIds[0], out var target))
+        {
+            return;
+        }
+
+        if (operation is "createFile" or "createFolder" or "addInclude")
+        {
+            var name = OptionalStrings(parameters, "names").FirstOrDefault();
+            var basePath = target.Kind == SolutionNodeKind.Project
+                ? Path.GetDirectoryName(target.PhysicalPath)
+                : target.PhysicalPath;
+            var path = OptionalString(parameters, "path");
+            if (name is not null && basePath is not null && path is not null
+                && Path.GetFullPath(path) != Path.GetFullPath(Path.Combine(basePath, name)))
+            {
+                throw new RpcException(
+                    ErrorCodes.OperationRejected,
+                    $"Path '{path}' does not belong to target '{target.Id}'.");
+            }
+            return;
+        }
+
+        var source = OptionalString(parameters, operation is "delete" or "removeInclude" ? "path" : "from");
+        if (source is not null
+            && (target.PhysicalPath is null
+                || Path.GetFullPath(source) != Path.GetFullPath(target.PhysicalPath)))
+        {
+            throw new RpcException(
+                ErrorCodes.OperationRejected,
+                $"Path '{source}' does not belong to target '{target.Id}'.");
         }
     }
 

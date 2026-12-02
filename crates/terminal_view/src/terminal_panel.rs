@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use breadcrumbs::Breadcrumbs;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
 use futures::{channel::oneshot, future::join_all};
 use gpui::{
@@ -92,6 +92,7 @@ pub struct TerminalPanel {
     restoring: bool,
     _restoration: Task<()>,
     deferred_tasks: HashMap<TaskId, Task<()>>,
+    cancelled_tasks: HashSet<TaskId>,
     assistant_enabled: bool,
     active: bool,
 }
@@ -112,6 +113,7 @@ impl TerminalPanel {
             restoring: false,
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
+            cancelled_tasks: HashSet::default(),
             assistant_enabled: false,
             active: false,
         };
@@ -657,6 +659,9 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        if self.cancelled_tasks.remove(&task.id) {
+            return Task::ready(Err(anyhow!("task was cancelled before startup")));
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(Err(anyhow!("failed to read workspace")));
         };
@@ -1222,6 +1227,42 @@ impl TerminalPanel {
 
     fn has_no_terminals(&self, cx: &App) -> bool {
         self.active_pane.read(cx).items_len() == 0 && self.pending_terminals_to_add == 0
+    }
+
+    /// Stops only the task with the given identity, including a deferred launch.
+    pub fn kill_task(&mut self, task_id: &TaskId, cx: &mut Context<Self>) -> bool {
+        let mut stopped = self.deferred_tasks.remove(task_id).is_some();
+        let terminals = self
+            .center
+            .panes()
+            .iter()
+            .flat_map(|pane| {
+                pane.read(cx)
+                    .items()
+                    .filter_map(|item| item.downcast::<TerminalView>())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        for terminal_view in terminals {
+            let matches = terminal_view
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .task()
+                .is_some_and(|task| &task.spawned_task.id == task_id);
+            if matches {
+                terminal_view.update(cx, |view, cx| {
+                    view.terminal().update(cx, |terminal, _| {
+                        terminal.kill_active_task();
+                    });
+                });
+                stopped = true;
+            }
+        }
+        if !stopped {
+            self.cancelled_tasks.insert(task_id.clone());
+        }
+        true
     }
 
     /// Stops the task running in the active terminal tab.
@@ -1865,6 +1906,7 @@ impl workspace::TerminalProvider for TerminalProvider {
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>> {
         let terminal_panel = self.0.clone();
+        let task_id = task.id.clone();
         window.spawn(cx, async move |cx| {
             let terminal = terminal_panel
                 .update_in(cx, |terminal_panel, window, cx| {
@@ -1874,6 +1916,13 @@ impl workspace::TerminalProvider for TerminalProvider {
                 .await;
             match terminal {
                 Ok(terminal) => {
+                    let cancelled = terminal_panel
+                        .update(cx, |panel, _| panel.cancelled_tasks.remove(&task_id));
+                    if cancelled {
+                        terminal
+                            .update(cx, |terminal, _| terminal.kill_active_task())
+                            .ok();
+                    }
                     let exit_status = terminal
                         .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
                         .ok()?
@@ -1982,6 +2031,75 @@ mod tests {
         assert_eq!(
             item_count, 5,
             "Terminal panel should bypass max_tabs limit and have all 5 terminals"
+        );
+    }
+
+    #[gpui::test]
+    async fn kill_task_removes_only_the_requested_deferred_task(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    cx.new(|cx| TerminalPanel::new(workspace, window, cx))
+                })
+            })
+            .unwrap();
+
+        terminal_panel.update(cx, |panel, cx| {
+            let running = TaskId("running".to_string());
+            let other = TaskId("other".to_string());
+            panel
+                .deferred_tasks
+                .insert(running.clone(), Task::ready(()));
+            panel.deferred_tasks.insert(other.clone(), Task::ready(()));
+
+            assert!(panel.kill_task(&running, cx));
+            assert!(!panel.deferred_tasks.contains_key(&running));
+            assert!(panel.deferred_tasks.contains_key(&other));
+        });
+    }
+
+    #[gpui::test]
+    async fn kill_task_before_startup_prevents_the_spawn(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    cx.new(|cx| TerminalPanel::new(workspace, window, cx))
+                })
+            })
+            .unwrap();
+
+        let task_id = TaskId("not-started".to_string());
+        let spawn = SpawnInTerminal {
+            id: task_id.clone(),
+            ..SpawnInTerminal::default()
+        };
+        let task = window_handle
+            .update(cx, |_, window, cx| {
+                terminal_panel.update(cx, |panel, cx| {
+                    assert!(panel.kill_task(&task_id, cx));
+                    panel.spawn_task(&spawn, window, cx)
+                })
+            })
+            .unwrap();
+
+        let error = task.await.expect_err("a cancelled task must not spawn");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "unexpected error: {error}"
         );
     }
 

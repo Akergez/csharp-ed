@@ -186,8 +186,8 @@ pub fn setup_dotnet() -> Step<Use> {
         "setup-dotnet",
         "4d6c8fcf3c8f7a60068d26b594648e99df24cee3", // v4.3.0
     )
-        .add_with(("dotnet-version", "10.0.x"))
-        .add_with(("cache", true))
+    .add_with(("dotnet-version", "10.0.x"))
+    .add_with(("cache", true))
 }
 
 pub fn setup_sentry() -> Step<Use> {

@@ -590,6 +590,8 @@ impl BackendLauncher {
                     let args = vec![
                         "exec".to_string(),
                         backend_dll.to_string_lossy().into_owned(),
+                        "--parent-pid".to_string(),
+                        std::process::id().to_string(),
                     ];
                     let transport = ProcessTransport::spawn(&program, &args).await?;
                     Ok(Box::new(transport) as Box<dyn crate::backend::BackendTransport>)

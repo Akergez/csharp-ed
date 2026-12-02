@@ -38,7 +38,7 @@ public sealed class SolutionWorkspace : IDisposable
         }
 
         var roslynFolders = TryReadRoslynFolders(projectPath, cancellationToken);
-        return new LoadedProject(evaluations, roslynFolders);
+        return new LoadedProject(evaluations, roslynFolders, configuration, platform);
     }
 
     private Project Evaluate(
@@ -130,4 +130,6 @@ public sealed record ProjectEvaluation(string? TargetFramework, Project Project)
 
 public sealed record LoadedProject(
     IReadOnlyList<ProjectEvaluation> Evaluations,
-    IReadOnlyDictionary<string, IReadOnlyList<string>> RoslynDocumentFolders);
+    IReadOnlyDictionary<string, IReadOnlyList<string>> RoslynDocumentFolders,
+    string Configuration,
+    string Platform);

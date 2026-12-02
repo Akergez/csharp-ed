@@ -106,17 +106,36 @@ public sealed class SolutionLoader
             fingerprintInputs.Add(entry.AbsolutePath);
 
             var projectFingerprint = SolutionIds.Fingerprint([entry.AbsolutePath]);
+            var projectConfiguration = activeConfiguration;
+            var projectPlatform = activePlatform;
+            try
+            {
+                var mapping = entry.Project.GetProjectConfiguration(activeConfiguration, activePlatform);
+                if (!string.IsNullOrEmpty(mapping.BuildType))
+                {
+                    projectConfiguration = mapping.BuildType;
+                }
+                if (!string.IsNullOrEmpty(mapping.Platform))
+                {
+                    projectPlatform = mapping.Platform;
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Projects without an explicit rule use the active solution values.
+            }
+
             var cacheKey = string.Join(
                 '|',
                 entry.ProjectId,
-                activeConfiguration,
-                activePlatform,
+                projectConfiguration,
+                projectPlatform,
                 projectFingerprint);
             activeCacheKeys.Add(cacheKey);
 
             if (!projectCache.TryGetValue(cacheKey, out var projectNode))
             {
-                projectNode = LoadProjectNode(entry, canonicalToProject, workspace, activeConfiguration, activePlatform, cancellationToken);
+                projectNode = LoadProjectNode(entry, canonicalToProject, workspace, projectConfiguration, projectPlatform, cancellationToken);
                 projectNode.Fingerprint = projectFingerprint;
                 projectCache[cacheKey] = projectNode;
             }
@@ -291,10 +310,28 @@ public sealed class SolutionLoader
         {
             throw;
         }
-        catch (Exception)
+        catch (Exception exception)
         {
+            // Surface the actual MSBuild reason instead of a generic message;
+            // without it the panel cannot tell the user what is wrong with the
+            // project file.
+            var reason = exception.GetBaseException().Message;
+            reason = string.Join(
+                ' ',
+                reason.Split(
+                    ['\r', '\n'],
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            if (reason.Length > 500)
+            {
+                reason = reason[..500];
+            }
+
+            var message = string.IsNullOrEmpty(reason)
+                ? "The project could not be evaluated by MSBuild."
+                : $"The project could not be evaluated by MSBuild: {reason}";
+            Console.Error.WriteLine($"{entry.AbsolutePath}: {message}");
             node.Diagnostics.Add(SolutionDiagnostic.Error(
-                "The project could not be evaluated by MSBuild.",
+                message,
                 entry.ProjectId,
                 SolutionIds.NormalizePath(entry.AbsolutePath)));
         }
@@ -321,6 +358,7 @@ public sealed class SolutionLoader
                 node.TargetFrameworks.Add(evaluation.TargetFramework);
             }
 
+            var outputDirectories = OutputDirectories(evaluation.Project, projectDirectory);
             foreach (var kind in FileKinds)
             {
                 foreach (var item in evaluation.Project.GetItems(kind))
@@ -334,6 +372,17 @@ public sealed class SolutionLoader
                     if (string.IsNullOrEmpty(physicalPath))
                     {
                         physicalPath = Path.GetFullPath(Path.Combine(projectDirectory, item.EvaluatedInclude));
+                    }
+
+                    // Items inside the project's own output/intermediate
+                    // directories are build artifacts, not sources. The same
+                    // goes for binary outputs that projects include explicitly:
+                    // they are not navigable source files and only add noise.
+                    if (outputDirectories.Any(directory => IsUnderDirectory(physicalPath, directory))
+                        || (kind != "Compile"
+                            && ArtifactExtensions.Contains(Path.GetExtension(physicalPath))))
+                    {
+                        continue;
                     }
 
                     var link = item.GetMetadataValue("Link");
@@ -382,6 +431,13 @@ public sealed class SolutionLoader
 
             foreach (var item in evaluation.Project.GetItems("Folder"))
             {
+                var folderPath = Path.GetFullPath(
+                    Path.Combine(projectDirectory, item.EvaluatedInclude));
+                if (outputDirectories.Any(directory => IsUnderDirectory(folderPath, directory)))
+                {
+                    continue;
+                }
+
                 var folder = SolutionIds.NormalizeLogicalPath(item.EvaluatedInclude);
                 if (folder.Length > 0)
                 {
@@ -467,6 +523,8 @@ public sealed class SolutionLoader
                 ProjectId = entry.ProjectId,
                 ProjectPath = SolutionIds.NormalizePath(entry.AbsolutePath),
                 TargetFramework = evaluation.TargetFramework,
+                Configuration = loaded.Configuration,
+                Platform = loaded.Platform,
                 Command = string.IsNullOrEmpty(runCommand) ? "dotnet" : runCommand,
                 Arguments = string.IsNullOrEmpty(runCommand)
                     ? []
@@ -571,6 +629,58 @@ public sealed class SolutionLoader
         rootFolders[logicalPath] = folder;
         (parent ?? projectNode).Children.Add(folder);
         return folder;
+    }
+
+    private static readonly HashSet<string> ArtifactExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dll",
+        ".exe",
+        ".pdb",
+        ".so",
+        ".dylib",
+        ".a",
+        ".lib",
+        ".obj",
+        ".o",
+        ".cache",
+        ".nupkg",
+        ".snupkg",
+        ".tlog",
+        ".lastbuildstate",
+        ".ilk",
+        ".exp",
+    };
+
+    /// Evaluated output and intermediate directories for one target framework.
+    /// `OutputPath`/`IntermediateOutputPath` already include the configuration
+    /// and TFM segments, so multi-targeted layouts are covered.
+    private static HashSet<string> OutputDirectories(
+        Microsoft.Build.Evaluation.Project project,
+        string projectDirectory)
+    {
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in new[]
+        {
+            "BaseOutputPath",
+            "OutputPath",
+            "BaseIntermediateOutputPath",
+            "IntermediateOutputPath",
+            "MSBuildProjectExtensionsPath",
+        })
+        {
+            var value = project.GetPropertyValue(property);
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                continue;
+            }
+
+            // MSBuild reports paths with the separators of the project's
+            // declared platform, which may be Windows-style on other OSes.
+            var normalized = value.Replace('\\', Path.DirectorySeparatorChar);
+            directories.Add(Path.GetFullPath(Path.Combine(projectDirectory, normalized)));
+        }
+
+        return directories;
     }
 
     private static bool IsUnderDirectory(string path, string directory)

@@ -504,6 +504,8 @@ impl ProcessTransport {
         let mut command = async_process::Command::new(program);
         command
             .args(args)
+            .env("MSBUILDDISABLENODEREUSE", "1")
+            .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
             .stdin(async_process::Stdio::piped())
             .stdout(async_process::Stdio::piped())
             .stderr(async_process::Stdio::piped());
@@ -532,7 +534,7 @@ impl ProcessTransport {
                 line.clear();
                 match stderr.read_line(&mut line).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => log::debug!("solution backend: {}", line.trim_end()),
+                    Ok(_) => log::warn!("solution backend: {}", line.trim_end()),
                 }
             }
         });
@@ -543,6 +545,20 @@ impl ProcessTransport {
             stdout: smol::lock::Mutex::new(futures::io::BufReader::new(stdout)),
             stderr_task: Mutex::new(Some(stderr_task)),
         })
+    }
+}
+
+impl Drop for ProcessTransport {
+    fn drop(&mut self) {
+        // The editor can go away without unwinding through `kill`; make sure
+        // the backend never outlives this transport.
+        let child = match self.child.get_mut() {
+            Ok(child) => child,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Err(error) = child.kill() {
+            log::debug!("failed to kill solution backend on drop: {error}");
+        }
     }
 }
 

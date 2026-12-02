@@ -30,6 +30,17 @@ public sealed class OperationValidatorTests
                 Name = "App",
                 PhysicalPath = Path.Combine(root, "App", "App.csproj"),
                 Capabilities = ["rename", "delete", "update", "remove", "addFile"],
+                Children =
+                [
+                    new SolutionNode
+                    {
+                        Id = "doc:program",
+                        Kind = SolutionNodeKind.Document,
+                        Name = "Program.cs",
+                        PhysicalPath = Path.Combine(root, "App", "Program.cs"),
+                        Capabilities = ["open"],
+                    },
+                ],
             },
         ],
     };
@@ -151,6 +162,35 @@ public sealed class OperationValidatorTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void IncludeOperationsRepeatCapabilityAndPhysicalPathChecks()
+    {
+        var root = Path.GetTempPath();
+        var snapshot = Snapshot(root);
+
+        var capability = Assert.Throws<RpcException>(() =>
+            OperationValidator.Validate(snapshot, Params(new JsonObject
+            {
+                ["generation"] = 7,
+                ["operation"] = "removeInclude",
+                ["targetIds"] = new JsonArray("doc:program"),
+                ["path"] = Path.Combine(root, "App", "Program.cs"),
+                ["projectPath"] = Path.Combine(root, "App", "App.csproj"),
+            })));
+        Assert.Contains("does not support 'delete'", capability.Message, StringComparison.Ordinal);
+
+        var traversal = Assert.Throws<RpcException>(() =>
+            OperationValidator.Validate(snapshot, Params(new JsonObject
+            {
+                ["generation"] = 7,
+                ["operation"] = "addInclude",
+                ["targetIds"] = new JsonArray("proj:app"),
+                ["path"] = Path.Combine(root, "..", "Outside.cs"),
+                ["projectPath"] = Path.Combine(root, "App", "App.csproj"),
+            })));
+        Assert.Contains("outside the solution", traversal.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

@@ -721,4 +721,40 @@ public sealed class SolutionEditorTests
             Directory.Delete(Path.GetDirectoryName(Path.GetDirectoryName(solutionPath))!, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task MoveIncludeRestoresBothProjectsWhenTheTargetEditFails()
+    {
+        var solutionPath = CopyFixture("BasicSolution.sln");
+        try
+        {
+            var directory = Path.GetDirectoryName(solutionPath)!;
+            var source = Path.Combine(directory, "App", "App.csproj");
+            var target = Path.Combine(directory, "Lib", "Lib.csproj");
+            var sourceContents = """
+                <Project>
+                  <ItemGroup><Compile Include="Move.cs" /></ItemGroup>
+                </Project>
+                """;
+            var targetContents = "<Project";
+            await File.WriteAllTextAsync(source, sourceContents);
+            await File.WriteAllTextAsync(target, targetContents);
+
+            await Assert.ThrowsAsync<System.Xml.XmlException>(() => ApplyAsync(solutionPath, new JsonObject
+            {
+                ["operation"] = "moveInclude",
+                ["sourceProjectPath"] = source,
+                ["targetProjectPath"] = target,
+                ["from"] = Path.Combine(directory, "App", "Move.cs"),
+                ["to"] = Path.Combine(directory, "Lib", "Move.cs"),
+            }));
+
+            Assert.Equal(sourceContents, await File.ReadAllTextAsync(source));
+            Assert.Equal(targetContents, await File.ReadAllTextAsync(target));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(Path.GetDirectoryName(solutionPath))!, recursive: true);
+        }
+    }
 }

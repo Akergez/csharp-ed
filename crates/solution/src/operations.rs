@@ -43,21 +43,26 @@ pub enum Operation {
         project_path: String,
     },
     AddInclude {
+        parent: NodeId,
         path: PathBuf,
         project_path: String,
         logical_path: Option<String>,
     },
     RemoveInclude {
+        target: NodeId,
         path: PathBuf,
         project_path: String,
     },
     RenameInclude {
+        target: NodeId,
         from: PathBuf,
         to: PathBuf,
         project_path: String,
         is_directory: bool,
     },
     MoveInclude {
+        target: NodeId,
+        destination: NodeId,
         from: PathBuf,
         to: PathBuf,
         source_project: String,
@@ -166,12 +171,13 @@ impl Operation {
     /// The capability a node must advertise for this operation.
     fn required_capability(&self) -> Option<Capability> {
         match self {
-            Self::CreateFile { .. } | Self::CreateFolder { .. } | Self::RestoreNode { .. } => {
-                Some(Capability::AddFile)
-            }
-            Self::RenameNode { .. } => Some(Capability::Rename),
-            Self::DeleteNode { .. } => Some(Capability::Delete),
-            Self::MoveNode { .. } => Some(Capability::Move),
+            Self::CreateFile { .. }
+            | Self::CreateFolder { .. }
+            | Self::RestoreNode { .. }
+            | Self::AddInclude { .. } => Some(Capability::AddFile),
+            Self::RenameNode { .. } | Self::RenameInclude { .. } => Some(Capability::Rename),
+            Self::DeleteNode { .. } | Self::RemoveInclude { .. } => Some(Capability::Delete),
+            Self::MoveNode { .. } | Self::MoveInclude { .. } => Some(Capability::Move),
             Self::AddProjectReference { .. }
             | Self::RemoveProjectReference { .. }
             | Self::AddPackage { .. }
@@ -191,24 +197,26 @@ impl Operation {
             | Self::DeleteConfiguration { .. }
             | Self::CreatePlatform { .. }
             | Self::RenamePlatform { .. }
-            | Self::DeletePlatform { .. }
-            | Self::AddInclude { .. }
-            | Self::RemoveInclude { .. }
-            | Self::RenameInclude { .. }
-            | Self::MoveInclude { .. } => None,
+            | Self::DeletePlatform { .. } => None,
         }
     }
 
     fn targets(&self) -> Vec<&NodeId> {
         match self {
-            Self::CreateFile { parent, .. } | Self::CreateFolder { parent, .. } => vec![parent],
-            Self::RenameNode { target, .. } | Self::DeleteNode { target, .. } => vec![target],
-            Self::RestoreNode { .. }
-            | Self::AddInclude { .. }
-            | Self::RemoveInclude { .. }
-            | Self::RenameInclude { .. }
-            | Self::MoveInclude { .. } => Vec::new(),
+            Self::CreateFile { parent, .. }
+            | Self::CreateFolder { parent, .. }
+            | Self::AddInclude { parent, .. } => vec![parent],
+            Self::RenameNode { target, .. }
+            | Self::DeleteNode { target, .. }
+            | Self::RemoveInclude { target, .. }
+            | Self::RenameInclude { target, .. } => vec![target],
+            Self::RestoreNode { .. } => Vec::new(),
             Self::MoveNode {
+                target,
+                destination,
+                ..
+            }
+            | Self::MoveInclude {
                 target,
                 destination,
                 ..
@@ -331,12 +339,31 @@ impl Operation {
         }
     }
 
+    fn physical_paths(&self) -> Vec<&Path> {
+        match self {
+            Self::CreateFile { path, .. }
+            | Self::CreateFolder { path, .. }
+            | Self::DeleteNode { path, .. }
+            | Self::RestoreNode { path, .. }
+            | Self::AddInclude { path, .. }
+            | Self::RemoveInclude { path, .. } => vec![path.as_path()],
+            Self::RenameNode { from, to, .. }
+            | Self::RenameInclude { from, to, .. }
+            | Self::MoveNode { from, to, .. }
+            | Self::MoveInclude { from, to, .. } => vec![from.as_path(), to.as_path()],
+            _ => Vec::new(),
+        }
+    }
+
     fn names(&self) -> Vec<&str> {
         match self {
             Self::CreateFile { name, .. } | Self::CreateFolder { name, .. } => {
                 vec![name.as_str()]
             }
-            Self::RenameNode { to, .. } => to
+            Self::RenameNode { to, .. }
+            | Self::RenameInclude { to, .. }
+            | Self::MoveNode { to, .. }
+            | Self::MoveInclude { to, .. } => to
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(|name| vec![name])
@@ -424,12 +451,15 @@ impl Operation {
                 path,
                 project_path,
                 logical_path,
+                ..
             } => serde_json::json!({
                 "path": path.to_string_lossy(),
                 "projectPath": project_path,
                 "logicalPath": logical_path,
             }),
-            Self::RemoveInclude { path, project_path } => serde_json::json!({
+            Self::RemoveInclude {
+                path, project_path, ..
+            } => serde_json::json!({
                 "path": path.to_string_lossy(),
                 "projectPath": project_path,
             }),
@@ -438,6 +468,7 @@ impl Operation {
                 to,
                 project_path,
                 is_directory,
+                ..
             } => serde_json::json!({
                 "from": from.to_string_lossy(),
                 "to": to.to_string_lossy(),
@@ -450,6 +481,7 @@ impl Operation {
                 source_project,
                 target_project,
                 logical_path,
+                ..
             } => serde_json::json!({
                 "from": from.to_string_lossy(),
                 "to": to.to_string_lossy(),
@@ -631,6 +663,11 @@ pub enum PreflightError {
         kind: NodeKind,
     },
     PathEscapesSolution(PathBuf),
+    UnexpectedPath {
+        node: NodeId,
+        path: PathBuf,
+    },
+    UnknownProject(PathBuf),
     InvalidName(String),
     FingerprintMismatch(PathBuf),
 }
@@ -655,6 +692,12 @@ impl std::fmt::Display for PreflightError {
             }
             Self::PathEscapesSolution(path) => {
                 write!(f, "path {} is outside the solution", path.display())
+            }
+            Self::UnexpectedPath { node, path } => {
+                write!(f, "path {} does not belong to node {node}", path.display())
+            }
+            Self::UnknownProject(path) => {
+                write!(f, "project {} is not part of the solution", path.display())
             }
             Self::InvalidName(name) => write!(f, "name {name:?} is not valid"),
             Self::FingerprintMismatch(path) => {
@@ -684,18 +727,32 @@ impl SolutionSnapshot {
         for name in plan.operation.names() {
             validate_name(name)?;
         }
-
+        for path in plan.operation.physical_paths() {
+            if !is_within(root, path) {
+                return Err(PreflightError::PathEscapesSolution(path.to_path_buf()));
+            }
+        }
         let capability = plan.operation.required_capability();
         for target in plan.operation.targets() {
             let node = self
                 .node(target)
                 .ok_or_else(|| PreflightError::UnknownNode(target.clone()))?;
 
-            if let Some(capability) = &capability {
+            let is_move_destination = matches!(
+                &plan.operation,
+                Operation::MoveNode { destination, .. } | Operation::MoveInclude { destination, .. }
+                if destination == target
+            );
+            let required = if is_move_destination {
+                Some(Capability::AddFile)
+            } else {
+                capability.clone()
+            };
+            if let Some(capability) = required {
                 if !node.can(capability.clone()) {
                     return Err(PreflightError::MissingCapability {
                         node: target.clone(),
-                        capability: capability.clone(),
+                        capability,
                     });
                 }
             }
@@ -707,7 +764,73 @@ impl SolutionSnapshot {
             }
         }
 
-        if let Operation::MoveNode { destination, .. } = &plan.operation {
+        for project_path in plan.operation.project_paths() {
+            let project_path = PathBuf::from(project_path);
+            let belongs_to_solution = self.all_projects().any(|project| {
+                project.physical_path.as_ref().is_some_and(|candidate| {
+                    normalize(root, candidate) == normalize(root, &project_path)
+                })
+            });
+            if !belongs_to_solution {
+                return Err(PreflightError::UnknownProject(project_path));
+            }
+        }
+
+        match &plan.operation {
+            Operation::CreateFile {
+                parent, path, name, ..
+            }
+            | Operation::CreateFolder {
+                parent, path, name, ..
+            } => {
+                let node = self
+                    .node(parent)
+                    .ok_or_else(|| PreflightError::UnknownNode(parent.clone()))?;
+                let base = match node.kind {
+                    NodeKind::Project => node.physical_path.as_deref().and_then(Path::parent),
+                    NodeKind::Folder | NodeKind::SolutionFolder => node.physical_path.as_deref(),
+                    _ => None,
+                };
+                let expected = base.map(|base| normalize(root, &base.join(name)));
+                if expected.as_ref() != Some(&normalize(root, path)) {
+                    return Err(PreflightError::UnexpectedPath {
+                        node: parent.clone(),
+                        path: path.clone(),
+                    });
+                }
+            }
+            Operation::AddInclude { .. } => {}
+            Operation::RenameNode { target, from, .. }
+            | Operation::DeleteNode {
+                target, path: from, ..
+            }
+            | Operation::RemoveInclude {
+                target, path: from, ..
+            }
+            | Operation::RenameInclude { target, from, .. }
+            | Operation::MoveNode { target, from, .. }
+            | Operation::MoveInclude { target, from, .. } => {
+                let node = self
+                    .node(target)
+                    .ok_or_else(|| PreflightError::UnknownNode(target.clone()))?;
+                if node
+                    .physical_path
+                    .as_ref()
+                    .map(|path| normalize(root, path))
+                    != Some(normalize(root, from))
+                {
+                    return Err(PreflightError::UnexpectedPath {
+                        node: target.clone(),
+                        path: from.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        if let Operation::MoveNode { destination, .. }
+        | Operation::MoveInclude { destination, .. } = &plan.operation
+        {
             let node = self
                 .node(destination)
                 .ok_or_else(|| PreflightError::UnknownNode(destination.clone()))?;

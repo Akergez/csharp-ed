@@ -829,7 +829,7 @@ pub struct SolutionExplorerSettingsContent {
     pub default_width: Option<crate::PixelSetting>,
     /// The position of the Solution Explorer.
     ///
-    /// Default: right
+    /// Default: left
     pub dock: Option<DockSide>,
     /// Whether the Solution Explorer should open on startup.
     ///
@@ -848,6 +848,14 @@ pub struct SolutionExplorerSettingsContent {
     ///
     /// Default: true
     pub show_restore_status: Option<bool>,
+    /// Whether to show ProjectReference nodes in the tree.
+    ///
+    /// Default: false
+    pub show_project_references: Option<bool>,
+    /// Whether to show NuGet PackageReference nodes in the tree.
+    ///
+    /// Default: false
+    pub show_package_references: Option<bool>,
 }
 
 #[with_fallible_options]

@@ -78,3 +78,14 @@
 - [x] 10.2 Прогнать acceptance-сценарии всех трёх specs на реальных `.sln` и `.slnx` fixtures: discovery, navigation, external reload, project/file/reference/package/config mutations, conflict handling, build/run/debug; проверить фактическое состояние файлов после каждого сценария.
 - [x] 10.3 Прогнать CI matrix Windows/macOS/Linux для backend и built-in C# compatibility, включая установленное внешнее расширение и untrusted/SSH states; проверить отсутствие OS-specific path, encoding и process-shutdown ошибок.
 - [x] 10.4 Проверить `openspec validate add-roslyn-solution-explorer --strict`, `git status --short` и отсутствие созданных сборками/тестами ненужных файлов в репозитории; удалить только артефакты своих запусков и повторно проверить чистый итоговый diff.
+
+## 11. Исправления нового ревью и представления дерева
+
+- [x] 11.1 Выполнять полный preflight create/rename/move/delete до любой физической записи: сохранять исходный target/name, проверять generation, fingerprints, capabilities, имя и все canonical physical paths; добавить regression-тесты traversal и unsupported node без изменений на диске.
+- [x] 11.2 Подключить production single-writer координацию физических операций и include/solution edits, настоящий trash/restore через `Project`, compensation при ошибке backend и покомандный результат; проверить injected failure и отсутствие конкуренции reload/restore/mutations.
+- [x] 11.3 Применять solution-to-project configuration/platform mappings в модели TargetPath и фактических Build/Run/Debug аргументах; проверить отличающийся project mapping на реальном `.sln`.
+- [x] 11.4 Привязать Stop к конкретной terminal task или целой debug session, отслеживать естественное завершение и не затрагивать чужую вкладку/поток; проверить build/run/debug lifecycle.
+- [x] 11.5 Повторно инициализировать Roslyn coordination при появлении первого `.cs` после worktree changes, не допуская параллельных повторных запусков.
+- [x] 11.6 Отображать папки перед файлами с детерминированной алфавитной сортировкой внутри групп, не меняя stable `SolutionNodeId`; использовать стандартные file/semantic icons Zed и проверить presentation-order GPUI-тестами.
+- [x] 11.7 Исключать фактические `bin`/`obj` build outputs и generated/cache-файлы из модели, включая multi-TFM layouts, не скрывая значимые пользовательские/linked/content файлы; добавить backend fixture с DLL/PDB/generated `.cs` и обычными документами.
+- [x] 11.8 Обновить C#-документацию и прогнать .NET/Rust regression-тесты, `cargo fmt --all -- --check`, targeted `./script/clippy`, реальные backend/Roslyn smoke и финальный `openspec validate --strict` с проверкой `git status --short`.

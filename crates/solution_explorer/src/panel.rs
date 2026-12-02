@@ -1,28 +1,36 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use db::kvp::KeyValueStore;
+use file_icons::FileIcons;
 use gpui::{
-    Action, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, IntoElement, MouseButton, Pixels, Render, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div, px,
-    uniform_list,
+    Action, App, AppContext as _, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, Pixels, Point, Render,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    actions, anchored, deferred, div, px, uniform_list,
 };
 use project::{
     Project,
+    debugger::session::{Session, SessionStateEvent},
     trusted_worktrees::{PathTrust, TrustedWorktrees},
 };
-use settings::{DockSide, Settings as _};
+use project_panel::project_panel_settings::ProjectPanelSettings;
+use settings::{DockSide, FolderIndicator, ProjectPanelEntrySpacing, Settings as _};
 use solution::{
     BackendLauncher, BackendSession, NodeId, NodeKind, Operation, SolutionBackend,
     SolutionCandidate, SolutionNode, SolutionSelection, SolutionSnapshot, SolutionState,
     SolutionStore, SolutionStoreEvent, auto_select, default_backend_dll, discover_solutions,
 };
-use task::{BuildTaskDefinition, DebugScenario, SharedTaskContext, TaskContext, TaskTemplate};
-use terminal_view::terminal_panel::KillActiveTask;
-use ui::{Button, Icon, IconName, Label, prelude::*};
+use task::{
+    BuildTaskDefinition, DebugScenario, SharedTaskContext, TaskContext, TaskId, TaskTemplate,
+};
+use terminal_view::terminal_panel::TerminalPanel;
+use ui::{
+    Button, ContextMenu, Icon, IconName, Label, ListItem, ListItemSpacing, Tooltip, prelude::*,
+};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{
@@ -132,6 +140,7 @@ struct Row {
     has_children: bool,
     is_expanded: bool,
     has_error: bool,
+    diagnostics: Vec<SharedString>,
     is_virtual: bool,
     is_linked: bool,
     physical_path: Option<PathBuf>,
@@ -241,10 +250,10 @@ enum FormAction {
     SelectTargetFramework,
 }
 
-#[derive(Clone)]
-struct ContextMenu {
-    title: SharedString,
-    items: Vec<(SharedString, FormAction)>,
+struct DeployedContextMenu {
+    menu: Entity<ContextMenu>,
+    position: Point<Pixels>,
+    _subscription: Subscription,
 }
 
 pub struct SolutionExplorer {
@@ -263,11 +272,13 @@ pub struct SolutionExplorer {
     show_log: bool,
     confirmation: Option<Confirmation>,
     form: Option<Form>,
-    context_menu: Option<ContextMenu>,
+    context_menu: Option<DeployedContextMenu>,
     active_operation: Option<SharedString>,
     pending_restore: Option<(PathBuf, Vec<String>)>,
-    last_trashed: Option<(PathBuf, PathBuf, String)>,
-    debug_is_active: bool,
+    last_trashed: bool,
+    debug_session: Option<Entity<Session>>,
+    debug_subscription: Option<Subscription>,
+    active_terminal_task: Option<TaskId>,
     discovering: bool,
     stale_selection: bool,
     scroll_handle: UniformListScrollHandle,
@@ -319,34 +330,14 @@ impl SolutionExplorer {
                                     this.operation_log.push(SharedString::from(message.clone()));
                                     this.show_log = true;
                                     this.active_operation = None;
+                                    this.last_trashed = store.read(cx).can_restore_trashed();
                                 }
                                 SolutionStoreEvent::OperationApplied(steps) => {
                                     for step in steps {
                                         this.operation_log.push(SharedString::from(step.clone()));
                                     }
                                     this.active_operation = None;
-                                    let details = store.read(cx).last_operation_details().cloned();
-                                    if let Some(details) = details {
-                                        let path =
-                                            details.get("path").and_then(|value| value.as_str());
-                                        let trash = details
-                                            .get("trashPath")
-                                            .and_then(|value| value.as_str());
-                                        let project = details
-                                            .get("projectPaths")
-                                            .and_then(|value| value.as_array())
-                                            .and_then(|paths| paths.first())
-                                            .and_then(|value| value.as_str());
-                                        if let (Some(path), Some(trash), Some(project)) =
-                                            (path, trash, project)
-                                        {
-                                            this.last_trashed = Some((
-                                                PathBuf::from(path),
-                                                PathBuf::from(trash),
-                                                project.to_string(),
-                                            ));
-                                        }
-                                    }
+                                    this.last_trashed = store.read(cx).can_restore_trashed();
                                     if let Some((path, sources)) = this.pending_restore.take() {
                                         this.restore_in_background(path, sources, cx);
                                     }
@@ -420,8 +411,10 @@ impl SolutionExplorer {
             context_menu: None,
             active_operation: None,
             pending_restore: None,
-            last_trashed: None,
-            debug_is_active: false,
+            last_trashed: false,
+            debug_session: None,
+            debug_subscription: None,
+            active_terminal_task: None,
             discovering,
             stale_selection: false,
             scroll_handle: UniformListScrollHandle::new(),
@@ -490,7 +483,12 @@ impl SolutionExplorer {
         };
 
         self.stale_selection = prune_panel_state(snapshot, &mut self.expanded, &mut self.selected);
-        self.rows = visible_rows(snapshot, &self.expanded);
+        let settings = SolutionExplorerSettings::get_global(cx);
+        let filter = RowFilter {
+            show_project_references: settings.show_project_references,
+            show_package_references: settings.show_package_references,
+        };
+        self.rows = visible_rows(snapshot, &self.expanded, filter);
     }
 
     fn activate_node(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
@@ -754,72 +752,8 @@ impl SolutionExplorer {
             return;
         };
         self.mark_active(format!("Applying {}", operation.wire_name()));
-        let result = match operation {
-            Operation::CreateFile {
-                path, project_path, ..
-            } => store.update(cx, |store, cx| {
-                store.create_solution_file(path, false, project_path, None, cx);
-                true
-            }),
-            Operation::CreateFolder {
-                path, project_path, ..
-            } => store.update(cx, |store, cx| {
-                store.create_solution_file(path, true, project_path, None, cx);
-                true
-            }),
-            Operation::RenameNode {
-                from,
-                to,
-                project_path,
-                ..
-            } => {
-                let is_directory = from.is_dir();
-                store.update(cx, |store, cx| {
-                    store.rename_solution_node(from, to, project_path, is_directory, cx);
-                    true
-                })
-            }
-            Operation::MoveNode {
-                from,
-                to,
-                source_project,
-                target_project,
-                logical_path,
-                ..
-            } => store.update(cx, |store, cx| {
-                store.move_solution_node(
-                    from,
-                    to,
-                    source_project,
-                    target_project,
-                    logical_path,
-                    cx,
-                );
-                true
-            }),
-            Operation::DeleteNode {
-                path, project_path, ..
-            } => {
-                let is_directory = path.is_dir();
-                store.update(cx, |store, cx| {
-                    store.delete_solution_node(path, is_directory, project_path, cx);
-                    true
-                })
-            }
-            operation => store.update(cx, |store, cx| store.apply_operation(operation, cx)),
-        };
+        let result = store.update(cx, |store, cx| store.apply_file_operation(operation, cx));
         if !result {
-            self.active_operation = None;
-        }
-        cx.notify();
-    }
-
-    fn apply_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        self.mark_active(format!("Applying {}", operation.wire_name()));
-        if !store.update(cx, |store, cx| store.apply_operation(operation, cx)) {
             self.active_operation = None;
         }
         cx.notify();
@@ -834,36 +768,13 @@ impl SolutionExplorer {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let backend = store.read(cx).backend();
-        cx.spawn(async move |this, cx| {
-            let outcome = backend.restore_with_sources(Some(path), sources).await;
-            let _ = this.update(cx, |this, cx| {
-                match outcome {
-                    Ok(outcome) if outcome.success => {
-                        this.operation_log
-                            .push(SharedString::from("dependencies restored"));
-                    }
-                    Ok(outcome) => {
-                        this.operation_log.push(SharedString::from(format!(
-                            "restore failed with exit code {:?}: {}",
-                            outcome.exit_code,
-                            outcome.output.lines().next().unwrap_or_default()
-                        )));
-                        this.show_log = true;
-                    }
-                    Err(error) => {
-                        this.operation_log
-                            .push(SharedString::from(format!("restore failed: {error}")));
-                        this.show_log = true;
-                    }
-                }
-                if let Some(store) = this.store.clone() {
-                    store.update(cx, |store, cx| store.reload(cx));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.mark_active("Restoring dependencies");
+        if !store.update(cx, |store, cx| {
+            store.restore_with_sources(Some(path), sources, cx)
+        }) {
+            self.active_operation = None;
+        }
+        cx.notify();
     }
 
     fn open_form(&mut self, form: Form, cx: &mut Context<Self>) {
@@ -1987,7 +1898,7 @@ impl SolutionExplorer {
                 };
                 let dirty = self.is_dirty(&path, cx);
                 self.request_confirmation(
-                    "Move to the Solution Explorer trash",
+                    "Move to the system trash",
                     vec![path.clone()],
                     dirty.then_some("The file has unsaved changes in an open buffer.".into()),
                     Operation::DeleteNode {
@@ -2057,7 +1968,13 @@ impl SolutionExplorer {
         }
     }
 
-    fn open_context_menu(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    fn open_context_menu(
+        &mut self,
+        id: NodeId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected = Some(id.clone());
         let Some(snapshot) = self.snapshot(cx) else {
             return;
@@ -2266,9 +2183,32 @@ impl SolutionExplorer {
             _ => {}
         }
         items.push(("Delete".into(), FormAction::DeleteSelected));
-        self.context_menu = Some(ContextMenu {
-            title: SharedString::from(node.name.clone()),
-            items,
+
+        let title = SharedString::from(node.name.clone());
+        let focus_handle = self.focus_handle.clone();
+        let this = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, move |menu, _window, _cx| {
+            let mut menu = menu.context(focus_handle).header(title);
+            for (label, action) in items {
+                let this = this.clone();
+                menu = menu.entry(label, None, move |window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.handle_context_action(action.clone(), window, cx);
+                    })
+                    .log_err();
+                });
+            }
+            menu
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu = None;
+            cx.notify();
+        });
+        self.context_menu = Some(DeployedContextMenu {
+            menu,
+            position,
+            _subscription: subscription,
         });
         cx.notify();
     }
@@ -2356,20 +2296,15 @@ impl SolutionExplorer {
     }
 
     fn restore_last_trashed(&mut self, cx: &mut Context<Self>) {
-        let Some((path, trash_path, project_path)) = self.last_trashed.clone() else {
-            self.status_message = Some("There is no recently deleted item to restore.".into());
-            cx.notify();
+        let Some(store) = self.store.clone() else {
             return;
         };
-        self.last_trashed = None;
-        self.apply_operation(
-            Operation::RestoreNode {
-                path,
-                trash_path,
-                project_path,
-            },
-            cx,
-        );
+        self.mark_active("Restoring deleted item");
+        if !store.update(cx, |store, cx| store.restore_last_trashed(cx)) {
+            self.active_operation = None;
+        }
+        self.last_trashed = store.read(cx).can_restore_trashed();
+        cx.notify();
     }
 
     fn set_startup_project(&mut self, project: Option<NodeId>, cx: &mut Context<Self>) {
@@ -2587,25 +2522,17 @@ impl SolutionExplorer {
             .size_full()
             .p_3()
             .gap_2()
-            .child(
-                Label::new(confirmation.title)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new("The following paths will be affected:")
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            );
+            .child(Label::new(confirmation.title).weight(FontWeight::SEMIBOLD))
+            .child(Label::new("The following paths will be affected:").color(Color::Muted));
         for path in &confirmation.paths {
             container = container.child(
-                Label::new(SharedString::from(path.display().to_string())).size(LabelSize::XSmall),
+                Label::new(SharedString::from(path.display().to_string())).size(LabelSize::Small),
             );
         }
         if let Some(hint) = confirmation.hint {
             container = container.child(
                 Label::new(hint)
-                    .size(LabelSize::XSmall)
+                    .size(LabelSize::Small)
                     .color(Color::Warning),
             );
         }
@@ -2630,17 +2557,17 @@ impl SolutionExplorer {
             return div().into_any_element();
         };
 
-        let mut container = v_flex().size_full().p_3().gap_2().child(
-            Label::new(form.title.clone())
-                .size(LabelSize::Small)
-                .weight(FontWeight::SEMIBOLD),
-        );
+        let mut container = v_flex()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(Label::new(form.title.clone()).weight(FontWeight::SEMIBOLD));
 
         for field in &form.fields {
             container = container
                 .child(
                     Label::new(field.label.clone())
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
                 .child(field.input.clone());
@@ -2649,7 +2576,7 @@ impl SolutionExplorer {
         if !form.choices.is_empty() {
             container = container.child(
                 Label::new("Choose one:")
-                    .size(LabelSize::XSmall)
+                    .size(LabelSize::Small)
                     .color(Color::Muted),
             );
             let mut choices = h_flex().flex_wrap().gap_1();
@@ -2665,7 +2592,6 @@ impl SolutionExplorer {
                         SharedString::from(format!("solution-choice-{index}")),
                         label,
                     )
-                    .label_size(LabelSize::XSmall)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(form) = this.form.as_mut() {
                             form.selected_choice = index;
@@ -2694,42 +2620,6 @@ impl SolutionExplorer {
             .into_any_element()
     }
 
-    fn render_context_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(menu) = self.context_menu.as_ref() else {
-            return div().into_any_element();
-        };
-
-        let mut container = v_flex().size_full().p_2().gap_1().child(
-            Label::new(menu.title.clone())
-                .size(LabelSize::Small)
-                .weight(FontWeight::SEMIBOLD),
-        );
-        for (label, action) in &menu.items {
-            let action = action.clone();
-            container = container.child(
-                Button::new(
-                    SharedString::from(format!("solution-context-{}", label)),
-                    label.clone(),
-                )
-                .full_width()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.context_menu = None;
-                    this.handle_context_action(action.clone(), window, cx);
-                })),
-            );
-        }
-        container
-            .child(
-                Button::new("solution-context-close", "Cancel").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.context_menu = None;
-                        cx.notify();
-                    },
-                )),
-            )
-            .into_any_element()
-    }
-
     fn build_settings(&self, cx: &App) -> (String, String, Option<String>) {
         let store = self.store.as_ref().map(|store| store.read(cx));
         let selection = store.as_ref().map(|store| store.selection().clone());
@@ -2745,6 +2635,31 @@ impl SolutionExplorer {
             .or_else(|| snapshot.and_then(|snapshot| snapshot.platforms.first().cloned()))
             .unwrap_or_else(|| "Any CPU".to_string());
         let target_framework = selection.and_then(|selection| selection.target_framework);
+        (configuration, platform, target_framework)
+    }
+
+    fn project_build_settings(
+        &self,
+        project_id: &NodeId,
+        cx: &App,
+    ) -> (String, String, Option<String>) {
+        let (mut configuration, mut platform, target_framework) = self.build_settings(cx);
+        if let Some(target) = self.snapshot(cx).and_then(|snapshot| {
+            snapshot
+                .launch_targets
+                .iter()
+                .find(|target| {
+                    &target.project_id == project_id
+                        && target_framework
+                            .as_deref()
+                            .map(|framework| target.target_framework.as_deref() == Some(framework))
+                            .unwrap_or(true)
+                })
+                .cloned()
+        }) {
+            configuration = target.configuration.unwrap_or(configuration);
+            platform = target.platform.unwrap_or(platform);
+        }
         (configuration, platform, target_framework)
     }
 
@@ -2772,7 +2687,10 @@ impl SolutionExplorer {
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Option<anyhow::Result<std::process::ExitStatus>>>> {
+    ) -> Option<(
+        TaskId,
+        Task<Option<anyhow::Result<std::process::ExitStatus>>>,
+    )> {
         let template = TaskTemplate {
             label: label.into(),
             command: "dotnet".to_string(),
@@ -2782,15 +2700,19 @@ impl SolutionExplorer {
         };
         let resolved = template.resolve_task("solution-explorer", &TaskContext::default())?;
         let spawn = resolved.resolved;
+        let task_id = spawn.id.clone();
         let workspace = self.workspace.upgrade()?;
-        Some(workspace.update(cx, |workspace, cx| {
+        self.active_terminal_task = Some(task_id.clone());
+        let task = workspace.update(cx, |workspace, cx| {
             workspace.spawn_in_terminal(spawn, window, cx)
-        }))
+        });
+        Some((task_id, task))
     }
 
     fn finish_task(
         &mut self,
         label: impl Into<SharedString>,
+        task_id: TaskId,
         task: Task<Option<anyhow::Result<std::process::ExitStatus>>>,
         cx: &mut Context<Self>,
     ) {
@@ -2806,7 +2728,10 @@ impl SolutionExplorer {
             let _ = this.update(cx, |this, cx| {
                 this.operation_log
                     .push(SharedString::from(format!("{label} {status}")));
-                this.active_operation = None;
+                if this.active_terminal_task.as_ref() == Some(&task_id) {
+                    this.active_terminal_task = None;
+                    this.active_operation = None;
+                }
                 cx.notify();
             });
         })
@@ -2822,7 +2747,8 @@ impl SolutionExplorer {
         let Some(project_path) = project.physical_path.clone() else {
             return;
         };
-        let (configuration, platform, target_framework) = self.build_settings(cx);
+        let (configuration, platform, target_framework) =
+            self.project_build_settings(&project.id, cx);
         let root = self.worktree_root.clone().unwrap_or_default();
         let args = build_arguments(
             &project_path,
@@ -2832,8 +2758,8 @@ impl SolutionExplorer {
         );
         let label = format!("Build {}", project.name);
         self.mark_active(label.clone());
-        if let Some(task) = self.spawn_dotnet(label.clone(), args, root, window, cx) {
-            self.finish_task(label, task, cx);
+        if let Some((task_id, task)) = self.spawn_dotnet(label.clone(), args, root, window, cx) {
+            self.finish_task(label, task_id, task, cx);
         } else {
             self.active_operation = None;
         }
@@ -2877,6 +2803,8 @@ impl SolutionExplorer {
             cx.notify();
             return;
         }
+        let configuration = target.configuration.clone().unwrap_or(configuration);
+        let platform = target.platform.clone().unwrap_or(platform);
         let Some(project_path) = project.physical_path.clone() else {
             return;
         };
@@ -2889,7 +2817,7 @@ impl SolutionExplorer {
         );
         let label = format!("Run {}", project.name);
         self.mark_active(label.clone());
-        let Some(build_task) = self.spawn_dotnet(
+        let Some((build_task_id, build_task)) = self.spawn_dotnet(
             format!("Build {}", project.name),
             build_args,
             root.clone(),
@@ -2903,6 +2831,9 @@ impl SolutionExplorer {
             let succeeded = matches!(build_task.await, Some(Ok(status)) if status.success());
             this.update_in(cx, |this, window, cx| {
                 if !succeeded {
+                    if this.active_terminal_task.as_ref() == Some(&build_task_id) {
+                        this.active_terminal_task = None;
+                    }
                     this.active_operation = None;
                     this.operation_log.push(SharedString::from(
                         "Run cancelled: the required build did not succeed.",
@@ -2918,8 +2849,10 @@ impl SolutionExplorer {
                     target.target_framework.as_deref(),
                     &target.arguments,
                 );
-                if let Some(task) = this.spawn_dotnet(label.clone(), args, root, window, cx) {
-                    this.finish_task(label.clone(), task, cx);
+                if let Some((task_id, task)) =
+                    this.spawn_dotnet(label.clone(), args, root, window, cx)
+                {
+                    this.finish_task(label.clone(), task_id, task, cx);
                 } else {
                     this.active_operation = None;
                 }
@@ -2960,6 +2893,8 @@ impl SolutionExplorer {
             cx.notify();
             return;
         };
+        let configuration = target.configuration.clone().unwrap_or(configuration);
+        let platform = target.platform.clone().unwrap_or(platform);
         let Some(project_path) = project.physical_path.clone() else {
             return;
         };
@@ -2988,48 +2923,85 @@ impl SolutionExplorer {
             tcp_connection: None,
         };
         self.mark_active(format!("Debug {}", project.name));
-        self.debug_is_active = true;
         let worktree_id = self.worktree_id;
-        if let Some(workspace) = self.workspace.upgrade() {
+        let session = self.workspace.upgrade().and_then(|workspace| {
             workspace.update(cx, |workspace, cx| {
-                workspace.start_debug_session(
-                    scenario,
-                    SharedTaskContext::from(TaskContext::default()),
-                    None,
-                    worktree_id,
-                    window,
-                    cx,
-                );
-            });
+                let panel = workspace.panel::<debugger_ui::debugger_panel::DebugPanel>(cx)?;
+                panel.update(cx, |panel, cx| {
+                    panel.start_session(
+                        scenario,
+                        SharedTaskContext::from(TaskContext::default()),
+                        None,
+                        worktree_id,
+                        window,
+                        cx,
+                    )
+                })
+            })
+        });
+        if let Some(session) = session {
+            self.debug_subscription = Some(cx.subscribe(&session, {
+                let session = session.clone();
+                move |this, _, event: &SessionStateEvent, cx| {
+                    if matches!(event, SessionStateEvent::Shutdown(_))
+                        && this.debug_session.as_ref() == Some(&session)
+                    {
+                        this.debug_session = None;
+                        this.operation_log
+                            .push(SharedString::from("Debug session finished."));
+                        cx.notify();
+                    }
+                }
+            }));
+            self.debug_session = Some(session);
+        } else {
+            self.status_message = Some("The debug session could not be started.".into());
+            self.debug_subscription = None;
         }
         self.active_operation = None;
         cx.notify();
     }
 
-    fn stop_active_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.debug_is_active {
-            self.debug_is_active = false;
+    fn stop_active_operation(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.debug_session.take() {
+            self.debug_subscription = None;
             self.active_operation = None;
             self.operation_log
                 .push(SharedString::from("Stopping the debug session."));
-            window.dispatch_action(Box::new(debugger_ui::Stop), cx);
+            let session_id = session.read(cx).session_id();
+            self.project.read(cx).dap_store().update(cx, |store, cx| {
+                store.shutdown_session(session_id, cx).detach();
+            });
             cx.notify();
             return;
         }
-        if self.active_operation.is_none()
-            && !self
-                .store
-                .as_ref()
-                .is_some_and(|store| store.read(cx).operation_in_flight())
+        if let Some(task_id) = self.active_terminal_task.take() {
+            if let Some(panel) = self
+                .workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+            {
+                panel.update(cx, |panel, cx| {
+                    panel.kill_task(&task_id, cx);
+                });
+            }
+            self.operation_log
+                .push(SharedString::from("Stopping the active task."));
+            self.active_operation = None;
+            cx.notify();
+            return;
+        }
+        if let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|store| store.read(cx).operation_in_flight())
         {
-            self.status_message = Some("No solution operation is running.".into());
+            store.update(cx, |store, cx| store.cancel_operation(cx));
+            self.active_operation = None;
             cx.notify();
             return;
         }
-        self.operation_log
-            .push(SharedString::from("Stopping the active task."));
-        self.active_operation = None;
-        window.dispatch_action(Box::new(KillActiveTask), cx);
+        self.status_message = Some("No solution operation is running.".into());
         cx.notify();
     }
 
@@ -3069,11 +3041,11 @@ impl SolutionExplorer {
     }
 
     fn render_chooser(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().size_full().p_2().gap_1().child(
-            Label::new("Select a solution")
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-        );
+        let mut list = v_flex()
+            .size_full()
+            .p_2()
+            .gap_1()
+            .child(Label::new("Select a solution").color(Color::Muted));
 
         for (index, candidate) in self.candidates.iter().enumerate() {
             let candidate = candidate.clone();
@@ -3093,26 +3065,12 @@ impl SolutionExplorer {
     }
 
     fn render_row(&self, row: Row, cx: &mut Context<Self>) -> impl IntoElement {
-        let chevron = if row.has_children {
-            Icon::new(if row.is_expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .size(IconSize::XSmall)
-            .color(Color::Muted)
-        } else {
-            Icon::new(IconName::ChevronRight)
-                .size(IconSize::XSmall)
-                .color(Color::Hidden)
-        };
-
-        let icon = match row.kind {
-            NodeKind::SolutionFolder | NodeKind::Folder => IconName::Folder,
-            NodeKind::Project => IconName::FileCode,
-            NodeKind::ProjectReference | NodeKind::PackageReference => IconName::FileGeneric,
-            _ => IconName::FileCode,
-        };
+        let metrics = TreeMetrics::new(cx);
+        let (chevron, icon) = row_indicators(&row, &metrics, cx);
+        let is_container = matches!(
+            row.kind,
+            NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project
+        );
 
         let id = row.id.clone();
         let context_id = row.id.clone();
@@ -3126,43 +3084,35 @@ impl SolutionExplorer {
                 .as_ref()
                 == Some(&row.id);
 
-        h_flex()
-            .id(SharedString::from(format!("solution-row-{}", row.id)))
-            .w_full()
-            .h(px(22.))
-            .pl(px(6. + row.depth as f32 * 12.))
-            .pr_2()
+        let details = h_flex()
+            .h_6()
             .gap_1()
-            .when(is_selected, |this| {
-                this.bg(cx.theme().colors().element_selected)
-            })
-            .hover(|this| this.bg(cx.theme().colors().element_hover))
-            .cursor_pointer()
-            .child(div().w(px(14.)).child(chevron))
-            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
             .child(
                 Label::new(row.name.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Default),
+                    .single_line()
+                    .color(Color::Default)
+                    .when(is_container && metrics.bold_folder_labels, |label| {
+                        label.weight(FontWeight::SEMIBOLD)
+                    }),
             )
             .when(is_startup, |this| {
                 this.child(
                     Label::new("startup")
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Accent),
                 )
             })
             .when(row.is_virtual, |this| {
                 this.child(
                     Label::new("virtual")
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
             })
             .when(row.is_linked, |this| {
                 this.child(
                     Label::new("linked")
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
             })
@@ -3172,16 +3122,57 @@ impl SolutionExplorer {
                         .size(IconSize::XSmall)
                         .color(Color::Warning),
                 )
+            });
+
+        // Same widget, spacing and indentation settings as the file tree in the
+        // Project Panel, so both trees line up exactly.
+        let list_item = ListItem::new(SharedString::from(format!("solution-row-{}", row.id)))
+            .indent_level(row.depth)
+            .indent_step_size(px(metrics.indent_size))
+            .spacing(metrics.spacing)
+            .selectable(false)
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .when_some(chevron, |this, chevron| this.child(chevron))
+                    .when_some(icon, |this, icon| this.child(icon)),
+            )
+            .child(details);
+
+        let diagnostics = (!row.diagnostics.is_empty()).then(|| {
+            SharedString::from(
+                row.diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        });
+
+        div()
+            .id(SharedString::from(format!(
+                "solution-row-wrapper-{}",
+                row.id
+            )))
+            .w_full()
+            .when(is_selected, |this| {
+                this.bg(cx.theme().colors().element_selected)
+            })
+            .hover(|this| this.bg(cx.theme().colors().element_hover))
+            .cursor_pointer()
+            .when_some(diagnostics, |this, diagnostics| {
+                this.tooltip(Tooltip::text(diagnostics))
             })
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _: &gpui::MouseDownEvent, _window, cx| {
-                    this.open_context_menu(context_id.clone(), cx);
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.open_context_menu(context_id.clone(), event.position, window, cx);
                 }),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.activate_node(id.clone(), window, cx);
             }))
+            .child(list_item)
             .into_any_element()
     }
 
@@ -3191,22 +3182,42 @@ impl SolutionExplorer {
             .p_4()
             .items_center()
             .justify_center()
-            .child(
-                Label::new(message)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
+            .child(Label::new(message).color(Color::Muted))
+    }
+}
+
+/// Which non-file nodes the tree shows. Package and project references are
+/// hidden by default so the tree mirrors the file tree: solution folders,
+/// projects, folders and files only.
+#[derive(Clone, Copy)]
+struct RowFilter {
+    show_project_references: bool,
+    show_package_references: bool,
+}
+
+impl RowFilter {
+    fn includes(&self, kind: NodeKind) -> bool {
+        match kind {
+            NodeKind::ProjectReference => self.show_project_references,
+            NodeKind::PackageReference => self.show_package_references,
+            _ => true,
+        }
     }
 }
 
 /// Flattens only the nodes whose ancestors are expanded, so the panel renders a
 /// bounded number of rows even for a large solution.
-fn visible_rows(snapshot: &solution::SolutionSnapshot, expanded: &HashSet<NodeId>) -> Vec<Row> {
+fn visible_rows(
+    snapshot: &solution::SolutionSnapshot,
+    expanded: &HashSet<NodeId>,
+    filter: RowFilter,
+) -> Vec<Row> {
     fn push(
         rows: &mut Vec<Row>,
         node: &solution::SolutionNode,
         depth: usize,
         expanded: &HashSet<NodeId>,
+        filter: RowFilter,
     ) {
         let is_expanded = expanded.contains(&node.id);
         rows.push(Row {
@@ -3214,30 +3225,213 @@ fn visible_rows(snapshot: &solution::SolutionSnapshot, expanded: &HashSet<NodeId
             kind: node.kind,
             name: node.name.clone().into(),
             depth,
-            has_children: !node.children.is_empty(),
+            has_children: node
+                .children
+                .iter()
+                .any(|child| filter.includes(child.kind)),
             is_expanded,
             has_error: node.has_error(),
+            diagnostics: node
+                .diagnostics
+                .iter()
+                .map(|diagnostic| SharedString::from(diagnostic.message.clone()))
+                .collect(),
             is_virtual: node.is_virtual,
             is_linked: node.is_linked,
             physical_path: node.physical_path.clone(),
         });
 
         if is_expanded {
-            for child in node.children.iter() {
-                push(rows, child, depth + 1, expanded);
+            let mut children: Vec<&SolutionNode> = node
+                .children
+                .iter()
+                .filter(|child| filter.includes(child.kind))
+                .collect();
+            children.sort_by(|left, right| sibling_order(left, right));
+            for child in children {
+                push(rows, child, depth + 1, expanded, filter);
             }
         }
     }
 
     let mut rows = Vec::new();
-    for folder in snapshot
+    let mut roots: Vec<&SolutionNode> = snapshot
         .solution_folders
         .iter()
         .chain(snapshot.projects.iter())
-    {
-        push(&mut rows, folder, 0, expanded);
+        .collect();
+    roots.sort_by(|left, right| sibling_order(left, right));
+    for node in roots {
+        push(&mut rows, node, 0, expanded, filter);
     }
     rows
+}
+
+/// Containers sort before their contents, so folders never interleave with
+/// files. Ties break case-insensitively, then by id, keeping the order stable
+/// across reloads while leaving node identity untouched.
+fn sibling_rank(kind: NodeKind) -> u8 {
+    match kind {
+        NodeKind::SolutionFolder | NodeKind::Folder => 0,
+        NodeKind::Project => 1,
+        NodeKind::Document => 2,
+        NodeKind::ProjectReference => 3,
+        NodeKind::PackageReference => 4,
+        NodeKind::Solution | NodeKind::Unknown => 5,
+    }
+}
+
+fn sibling_order(left: &SolutionNode, right: &SolutionNode) -> Ordering {
+    sibling_rank(left.kind)
+        .cmp(&sibling_rank(right.kind))
+        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        .then_with(|| left.name.cmp(&right.name))
+        .then_with(|| left.id.as_str().cmp(right.id.as_str()))
+}
+
+/// Layout values taken from the Project Panel settings so the solution tree
+/// uses exactly the same indentation, row spacing and icon preferences as the
+/// file tree. Falls back to the Project Panel defaults when that settings type
+/// is not registered (for example in isolated tests).
+struct TreeMetrics {
+    indent_size: f32,
+    spacing: ListItemSpacing,
+    file_icons: bool,
+    folder_indicator: FolderIndicator,
+    bold_folder_labels: bool,
+}
+
+impl TreeMetrics {
+    fn new(cx: &App) -> Self {
+        match ProjectPanelSettings::try_get(cx) {
+            Some(settings) => Self {
+                indent_size: settings.indent_size,
+                spacing: match settings.entry_spacing {
+                    ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
+                    ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
+                },
+                file_icons: settings.file_icons,
+                folder_indicator: settings.folder_indicator,
+                bold_folder_labels: settings.bold_folder_labels,
+            },
+            None => Self {
+                indent_size: 20.,
+                spacing: ListItemSpacing::Dense,
+                file_icons: true,
+                folder_indicator: FolderIndicator::Icon,
+                bold_folder_labels: false,
+            },
+        }
+    }
+}
+
+/// Resolves chevron and icon exactly like the file tree: folder indicators come
+/// from the shared `file_icons` theme, documents from the themed file icon for
+/// their physical path.
+fn row_indicators(
+    row: &Row,
+    metrics: &TreeMetrics,
+    cx: &App,
+) -> (Option<AnyElement>, Option<AnyElement>) {
+    let is_container = matches!(
+        row.kind,
+        NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project
+    );
+
+    let folder_path = row.physical_path.as_deref().map(|path| {
+        if row.kind == NodeKind::Project {
+            path.parent().unwrap_or(Path::new(""))
+        } else {
+            path
+        }
+    });
+
+    let (chevron_path, folder_icon) = match (is_container, folder_path) {
+        (true, Some(path)) => {
+            let indicators = FileIcons::get_folder_indicators(
+                metrics.folder_indicator,
+                row.is_expanded,
+                path,
+                cx,
+            );
+            (indicators.chevron, indicators.icon)
+        }
+        _ => (None, None),
+    };
+
+    let chevron = match chevron_path {
+        Some(path) => Some(Icon::from_path(path).color(Color::Muted).into_any_element()),
+        // Under the `both` indicator files reserve the chevron slot so their
+        // icons line up under folder chevrons, exactly like the Project Panel.
+        None if !is_container
+            && metrics.folder_indicator.shows_chevron()
+            && metrics.folder_indicator.shows_icon() =>
+        {
+            Some(
+                Icon::new(IconName::ChevronRight)
+                    .color(Color::Hidden)
+                    .into_any_element(),
+            )
+        }
+        None => None,
+    };
+
+    let file_icon = match row.kind {
+        NodeKind::Document if metrics.file_icons => row
+            .physical_path
+            .as_deref()
+            .and_then(|path| FileIcons::get_icon(path, cx)),
+        _ => None,
+    };
+
+    let icon = if is_container {
+        if !metrics.folder_indicator.shows_icon() {
+            None
+        } else {
+            let icon = match folder_icon {
+                Some(path) => Icon::from_path(path),
+                None => Icon::new(if row.is_expanded {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                }),
+            };
+            Some(icon.color(Color::Muted).into_any_element())
+        }
+    } else {
+        let icon = match file_icon {
+            Some(path) => Icon::from_path(path),
+            None => Icon::new(match row.kind {
+                NodeKind::ProjectReference => IconName::Link,
+                NodeKind::PackageReference => IconName::Box,
+                NodeKind::Solution => IconName::FileGeneric,
+                NodeKind::Document | NodeKind::Unknown => document_fallback_icon(row),
+                NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project => IconName::Folder,
+            }),
+        };
+        Some(icon.color(Color::Muted).into_any_element())
+    };
+
+    (chevron, icon)
+}
+
+fn document_fallback_icon(row: &Row) -> IconName {
+    let extension = row
+        .physical_path
+        .as_deref()
+        .and_then(Path::extension)
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "cs" | "csproj" | "sln" | "slnx" | "fs" | "fsproj" | "vb" | "vbproj" => IconName::FileCode,
+        "md" | "markdown" => IconName::FileMarkdown,
+        "json" | "jsonc" => IconName::Json,
+        "xml" | "config" | "props" | "targets" | "resx" => IconName::FileDoc,
+        "txt" => IconName::FileTextOutlined,
+        "lock" => IconName::FileLock,
+        _ => IconName::FileGeneric,
+    }
 }
 
 fn selection_key(worktree_root: &std::path::Path) -> String {
@@ -3424,136 +3618,122 @@ impl Render for SolutionExplorer {
             )
         });
 
-        let header = h_flex()
+        let header = v_flex()
             .w_full()
-            .h(px(30.))
             .px_2()
-            .gap_2()
+            .py_1()
+            .gap_1()
             .border_b_1()
             .border_color(cx.theme().colors().border)
-            .child(Icon::new(IconName::FileCode).size(IconSize::Small))
             .child(
-                Label::new(
-                    self.candidates
-                        .first()
-                        .map(|candidate| SharedString::from(candidate.name.clone()))
-                        .unwrap_or_else(|| "Solution Explorer".into()),
-                )
-                .size(LabelSize::Small)
-                .weight(FontWeight::SEMIBOLD),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(Icon::new(IconName::FileCode).size(IconSize::Small))
+                    .child(
+                        Label::new(
+                            self.candidates
+                                .first()
+                                .map(|candidate| SharedString::from(candidate.name.clone()))
+                                .unwrap_or_else(|| "Solution Explorer".into()),
+                        )
+                        .weight(FontWeight::SEMIBOLD),
+                    )
+                    .when(self.stale_selection, |this| {
+                        this.child(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::XSmall)
+                                .color(Color::Warning),
+                        )
+                    })
+                    .when_some(store_state.clone(), |this, (state, _)| {
+                        let label = if self
+                            .store
+                            .as_ref()
+                            .is_some_and(|store| store.read(cx).file_operation_in_flight())
+                        {
+                            "Applying"
+                        } else {
+                            state_label(&state)
+                        };
+                        this.child(
+                            Label::new(SharedString::from(label))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    }),
             )
-            .when(self.stale_selection, |this| {
-                this.child(
-                    Icon::new(IconName::Warning)
-                        .size(IconSize::XSmall)
-                        .color(Color::Warning),
-                )
-            })
             .when(self.store.is_some(), |this| {
                 this.child(
-                    Button::new("solution-new-project", "New")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_create_project_form(window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("solution-add-project", "Add")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_add_project_form(window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("solution-new-folder", "Folder")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("solution-new-project", "New").on_click(cx.listener(
+                                |this, _, window, cx| this.open_create_project_form(window, cx),
+                            )),
+                        )
+                        .child(
+                            Button::new("solution-add-project", "Add").on_click(cx.listener(
+                                |this, _, window, cx| this.open_add_project_form(window, cx),
+                            )),
+                        )
+                        .child(Button::new("solution-new-folder", "Folder").on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.open_new_folder_form(window, cx)
                             }),
-                        ),
-                )
-                .child(
-                    Button::new("solution-build", "Build")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(
+                        ))
+                        .child(Button::new("solution-build", "Build").on_click(
                             cx.listener(|this, _, window, cx| this.build_startup(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("solution-run", "Run")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| this.run_startup(window, cx))),
-                )
-                .child(
-                    Button::new("solution-debug", "Debug")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(
+                        ))
+                        .child(Button::new("solution-run", "Run").on_click(
+                            cx.listener(|this, _, window, cx| this.run_startup(window, cx)),
+                        ))
+                        .child(Button::new("solution-debug", "Debug").on_click(
                             cx.listener(|this, _, window, cx| this.debug_startup(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("solution-stop", "Stop")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.stop_active_operation(window, cx)
-                        })),
-                )
-                .when(
-                    self.store
-                        .as_ref()
-                        .is_some_and(|store| store.read(cx).operation_in_flight()),
-                    |this| {
-                        this.child(
-                            Button::new("solution-cancel-operation", "Cancel")
-                                .label_size(LabelSize::XSmall)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(store) = this.store.clone() {
-                                        store.update(cx, |store, cx| store.cancel_operation(cx));
-                                    }
-                                    this.active_operation = None;
-                                    cx.notify();
-                                })),
+                        ))
+                        .child(Button::new("solution-stop", "Stop").on_click(cx.listener(
+                            |this, _, window, cx| this.stop_active_operation(window, cx),
+                        )))
+                        .when(
+                            self.store
+                                .as_ref()
+                                .is_some_and(|store| store.read(cx).operation_in_flight()),
+                            |this| {
+                                this.child(
+                                    Button::new("solution-cancel-operation", "Cancel").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(store) = this.store.clone() {
+                                                store.update(cx, |store, cx| {
+                                                    store.cancel_operation(cx)
+                                                });
+                                            }
+                                            this.active_operation = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            },
                         )
-                    },
-                )
-            })
-            .when_some(self.last_trashed.clone(), |this, _| {
-                this.child(
-                    Button::new("solution-undo-delete", "Undo delete")
-                        .label_size(LabelSize::XSmall)
-                        .on_click(cx.listener(|this, _, _, cx| this.restore_last_trashed(cx))),
-                )
-            })
-            .when_some(self.active_operation.clone(), |this, operation| {
-                this.child(
-                    Label::new(operation)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-            })
-            .child(
-                Button::new("solution-log", "Log")
-                    .label_size(LabelSize::XSmall)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_log = !this.show_log;
-                        cx.notify();
-                    })),
-            )
-            .when_some(store_state.clone(), |this, (state, _)| {
-                let label = if self
-                    .store
-                    .as_ref()
-                    .is_some_and(|store| store.read(cx).file_operation_in_flight())
-                {
-                    "Applying"
-                } else {
-                    state_label(&state)
-                };
-                this.child(
-                    Label::new(SharedString::from(label))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
+                        .when(self.last_trashed, |this| {
+                            this.child(Button::new("solution-undo-delete", "Undo delete").on_click(
+                                cx.listener(|this, _, _, cx| this.restore_last_trashed(cx)),
+                            ))
+                        })
+                        .when_some(self.active_operation.clone(), |this, operation| {
+                            this.child(
+                                Label::new(operation)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .child(Button::new("solution-log", "Log").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.show_log = !this.show_log;
+                                cx.notify();
+                            },
+                        ))),
                 )
             });
 
@@ -3580,25 +3760,23 @@ impl Render for SolutionExplorer {
             self.render_confirmation(cx).into_any_element()
         } else if self.form.is_some() {
             self.render_form(cx).into_any_element()
-        } else if self.context_menu.is_some() {
-            self.render_context_menu(cx).into_any_element()
         } else if self.show_log {
-            let mut log = v_flex().size_full().p_2().gap_1().child(
-                Label::new("Solution Explorer log")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            );
+            let mut log = v_flex()
+                .size_full()
+                .p_2()
+                .gap_1()
+                .child(Label::new("Solution Explorer log").color(Color::Muted));
             if self.operation_log.is_empty() {
                 log = log.child(
                     Label::new("No operations have failed yet.")
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Muted),
                 );
             }
             for (index, message) in self.operation_log.iter().enumerate().rev().take(50) {
                 log = log.child(
                     Label::new(SharedString::from(format!("{index}: {message}")))
-                        .size(LabelSize::XSmall),
+                        .size(LabelSize::Small),
                 );
             }
             log.into_any_element()
@@ -3609,11 +3787,7 @@ impl Render for SolutionExplorer {
                 .gap_2()
                 .items_center()
                 .justify_center()
-                .child(
-                    Label::new(SharedString::from(message))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                );
+                .child(Label::new(SharedString::from(message)).color(Color::Muted));
             if matches!(store_state.clone(), Some((SolutionState::Untrusted, _))) {
                 container = container.child(
                     Button::new("solution-trust", "Trust")
@@ -3632,11 +3806,7 @@ impl Render for SolutionExplorer {
                 .gap_2()
                 .items_center()
                 .justify_center()
-                .child(
-                    Label::new(SharedString::from(error))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
+                .child(Label::new(SharedString::from(error)).color(Color::Muted))
                 .child(
                     Button::new("solution-retry", "Retry")
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
@@ -3676,6 +3846,14 @@ impl Render for SolutionExplorer {
             .on_action(cx.listener(Self::reveal_active_file))
             .child(header)
             .child(div().flex_1().min_h_0().w_full().child(body))
+            .children(self.context_menu.as_ref().map(|context_menu| {
+                deferred(
+                    anchored()
+                        .position(context_menu.position)
+                        .child(context_menu.menu.clone()),
+                )
+                .with_priority(3)
+            }))
     }
 }
 
@@ -3768,15 +3946,20 @@ mod tests {
         .unwrap()
     }
 
+    const ALL_ROWS: RowFilter = RowFilter {
+        show_project_references: true,
+        show_package_references: true,
+    };
+
     #[test]
     fn only_visible_rows_are_flattened_for_a_large_solution() {
         let snapshot = large_snapshot(1000, 5);
 
-        let rows = visible_rows(&snapshot, &HashSet::new());
+        let rows = visible_rows(&snapshot, &HashSet::new(), ALL_ROWS);
         assert_eq!(rows.len(), 1000);
 
         let expanded = HashSet::from([NodeId::new("proj:7")]);
-        let rows = visible_rows(&snapshot, &expanded);
+        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
         assert_eq!(rows.len(), 1005);
         assert_eq!(
             rows.iter().filter(|row| row.depth == 1).count(),
@@ -3789,7 +3972,7 @@ mod tests {
     fn virtual_linked_and_failed_nodes_keep_their_state() {
         let snapshot = large_snapshot(2, 2);
         let expanded = HashSet::from([NodeId::new("proj:0")]);
-        let rows = visible_rows(&snapshot, &expanded);
+        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
 
         let project = rows.first().unwrap();
         assert!(project.has_error);
@@ -3805,6 +3988,93 @@ mod tests {
             .find(|row| row.id == NodeId::new("doc:0:File1.cs"))
             .unwrap();
         assert!(linked_row.is_linked);
+    }
+
+    #[test]
+    fn folders_sort_before_files_and_siblings_are_alphabetical() {
+        let snapshot = SolutionSnapshot::parse(
+            &serde_json::to_vec(&json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "generation": 1,
+                "solutionPath": "/repo/App.sln",
+                "name": "App",
+                "format": "sln",
+                "rootDirectory": "/repo",
+                "fingerprint": "abc",
+                "projects": [{
+                    "id": "proj:app",
+                    "kind": "project",
+                    "name": "App",
+                    "physicalPath": "/repo/App/App.csproj",
+                    "children": [
+                        {
+                            "id": "pkg:app:Newtonsoft.Json",
+                            "kind": "packageReference",
+                            "name": "Newtonsoft.Json"
+                        },
+                        {
+                            "id": "doc:app:Zeta.cs",
+                            "kind": "document",
+                            "name": "Zeta.cs",
+                            "physicalPath": "/repo/App/Zeta.cs"
+                        },
+                        {
+                            "id": "folder:app:src",
+                            "kind": "folder",
+                            "name": "src",
+                            "physicalPath": "/repo/App/src",
+                            "children": [{
+                                "id": "doc:app:src/A.cs",
+                                "kind": "document",
+                                "name": "A.cs",
+                                "physicalPath": "/repo/App/src/A.cs"
+                            }]
+                        },
+                        {
+                            "id": "doc:app:Alpha.cs",
+                            "kind": "document",
+                            "name": "Alpha.cs",
+                            "physicalPath": "/repo/App/Alpha.cs"
+                        },
+                        {
+                            "id": "ref:app:lib",
+                            "kind": "projectReference",
+                            "name": "Lib"
+                        }
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let expanded = HashSet::from([NodeId::new("proj:app"), NodeId::new("folder:app:src")]);
+        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "App",
+                "src",
+                "A.cs",
+                "Alpha.cs",
+                "Zeta.cs",
+                "Lib",
+                "Newtonsoft.Json"
+            ]
+        );
+
+        let default_filter = RowFilter {
+            show_project_references: false,
+            show_package_references: false,
+        };
+        let rows = visible_rows(&snapshot, &expanded, default_filter);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec!["App", "src", "A.cs", "Alpha.cs", "Zeta.cs"],
+            "references and packages are hidden by default"
+        );
     }
 
     #[test]
@@ -3854,6 +4124,8 @@ mod tests {
             project_id: NodeId::new("proj:app"),
             project_path: PathBuf::from("/repo/App/App.csproj"),
             target_framework: Some("net10.0".into()),
+            configuration: Some("Debug".into()),
+            platform: Some("Any CPU".into()),
             fingerprint: None,
             command: "dotnet".into(),
             arguments: vec!["--fixture".into()],
@@ -3902,6 +4174,7 @@ mod tests {
             has_children,
             is_expanded: false,
             has_error: false,
+            diagnostics: Vec::new(),
             is_virtual: false,
             is_linked: false,
             physical_path: physical_path.map(PathBuf::from),

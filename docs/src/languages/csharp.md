@@ -226,7 +226,9 @@ The panel requires:
   MSBuild and `dotnet`;
 - the Roslyn language server, which is used to read the solution. The panel
   starts Roslyn itself by registering the first C# document in the worktree, so
-  opening a `.cs` file manually is not required. If C# is configured to run only
+  opening a `.cs` file manually is not required. If the worktree has no C# file
+  yet, the panel retries when the first one is created or added, without
+  reopening the panel. If C# is configured to run only
   `csharp-ls` or OmniSharp, the panel explains the limitation and keeps your
   language server choice unchanged.
 
@@ -246,7 +248,7 @@ Solution Explorer settings:
   "solution_explorer": {
     "button": true,
     "default_width": 300,
-    "dock": "right",
+    "dock": "left",
     "starts_open": false,
     "auto_reveal_entries": true,
     "show_error_diagnostics": true,
@@ -284,6 +286,16 @@ default globs (`**/*.cs` and `**/*.resx`) do not get a duplicate explicit
 `Compile` or `EmbeddedResource` entry. Projects that disable default items, and
 non-SDK projects, get an explicit entry instead.
 
+Sibling nodes sort containers before their contents: folders first, then files,
+references and packages, each alphabetically, so a folder is never interleaved
+with files. The tree hides generated files and anything under the project's own
+evaluated output and intermediate directories (`bin`/`obj`, including
+per-configuration and per-target-framework subdirectories), as well as binary
+build artifacts such as DLL, PDB, EXE, cache and native libraries that projects
+include explicitly; ordinary text, content and linked user files stay visible.
+Projects, solution folders and folders all use the folder icon, exactly like the
+file-based Project Panel, so the two trees read the same way.
+
 Virtual and linked files keep their logical path and physical path separate.
 The tree marks them with `virtual` and `linked`, and opening one opens the
 physical file. Moving a file across projects shows the target physical path
@@ -291,6 +303,12 @@ before the operation. File creation, renames and deletions go through the same
 worktree APIs as the Project Panel, so open buffers, watchers and LSP
 `willRename`/`didRename` see them; the backend only updates the project item
 list afterwards. A target path is never silently overwritten.
+
+Deleting a file or folder moves it to the platform trash through Zed's own
+trash support, and `Undo delete` restores the most recently deleted item. If
+the backend cannot update the project file after the physical step, the
+physical change is rolled back and the error reports both steps, so the tree
+never claims success for a partial edit.
 
 ### Project references and NuGet
 
@@ -319,6 +337,12 @@ remembered per solution together with the selected configuration, platform and
 target framework. For multi-targeted projects, choose the target framework from
 the same menu.
 
+Solution configurations can map a project to a different project configuration
+or platform. The panel applies that mapping to the evaluated `TargetPath` and to
+the actual **Build**, **Run** and **Debug** arguments, so a project mapped from
+`Release|Any CPU` to `Debug|Any CPU` builds and launches from its `Debug`
+output instead of the solution-level configuration.
+
 The toolbar buttons run the startup project:
 
 - **Build** runs `dotnet build` with the selected configuration, platform and
@@ -330,9 +354,13 @@ The toolbar buttons run the startup project:
   working directory and launch arguments. It uses the existing
   `dap.netcoredbg` settings (binary path, arguments and environment) rather
   than a separate debugger mechanism.
-- **Stop** kills the running task through the terminal, or stops the active
-  debug session through the debugger; Cancel next to an in-flight solution
-  operation aborts it before the next write and reloads the model from disk.
+- **Stop** kills exactly the task started from Solution Explorer (including one
+  still waiting to start) or shuts down the whole debug session that this panel
+  started; it does not affect an unrelated terminal tab or a single thread.
+  Tasks and sessions that finish on their own clear the panel's active state, so
+  a later **Stop** never targets an operation that already ended. Cancel next to
+  an in-flight solution operation aborts it before the next write and reloads
+  the model from disk.
 
 Unsupported project types stay in the tree with a diagnostic and only expose
 actions that are safe for them; file, reference and package operations are

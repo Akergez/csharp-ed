@@ -189,10 +189,10 @@ impl DebugPanel {
         worktree_id: Option<WorktreeId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Entity<Session>> {
         let dap_store = self.project.read(cx).dap_store();
         let Some(adapter) = DapRegistry::global(cx).adapter(&scenario.adapter) else {
-            return;
+            return None;
         };
         let quirks = SessionQuirks {
             compact: adapter.compact_child_session(),
@@ -221,7 +221,7 @@ impl DebugPanel {
             .or_else(|| self.project.read(cx).visible_worktrees(cx).next())
         else {
             log::debug!("Could not find a worktree to spawn the debug session in");
-            return;
+            return None;
         };
 
         self.debug_scenario_scheduled_last = true;
@@ -308,6 +308,7 @@ impl DebugPanel {
                 debug_panic!("Session state should be in building because we are just starting it");
             }
         });
+        Some(session)
     }
 
     pub(crate) fn rerun_last_session(
