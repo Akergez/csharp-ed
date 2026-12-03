@@ -88,7 +88,7 @@ pub(crate) fn commit_context_menu(
                     workspace
                         .update(cx, |workspace, cx| {
                             let project = workspace.project().clone();
-                            crate::branch_diff::BranchDiff::deploy_commit_local(
+                            crate::changed_files_panel::ChangedFilesPanel::show(
                                 workspace,
                                 project,
                                 repository,

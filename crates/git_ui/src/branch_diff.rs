@@ -1,7 +1,6 @@
 use crate::{
     branch_picker,
-    changed_files::{ChangedFileEntry, ChangedFiles, render_changed_files},
-    diff_multibuffer::{DiffMultibuffer, DiffMultibufferEvent},
+    diff_multibuffer::DiffMultibuffer,
     git_panel::GitStatusEntry,
     project_diff::{
         self, CompareWithBranch, DeployBranchDiff, ProjectDiff, ReviewDiff,
@@ -56,11 +55,10 @@ fn short_sha(sha: &str) -> &str {
 /// the editor (the merge styling is identical for every base ref).
 pub struct BranchDiff {
     diff: Entity<DiffMultibuffer>,
-    changed_files: Option<Entity<ChangedFiles>>,
+    commit_file: Option<RepoPath>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     _diff_event_subscription: Subscription,
-    _navigator_subscriptions: Vec<Subscription>,
 }
 
 struct BranchDiffAddon {
@@ -259,11 +257,12 @@ impl BranchDiff {
         }
     }
 
-    pub(crate) fn deploy_commit_local(
+    pub(crate) fn deploy_commit_local_file(
         workspace: &mut Workspace,
         project: Entity<Project>,
         intended_repo: Entity<Repository>,
         commit_sha: SharedString,
+        path: RepoPath,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
@@ -272,9 +271,10 @@ impl BranchDiff {
             matches!(
                 item.diff_base(cx),
                 DiffBase::Commit { commit_sha: existing } if existing == &commit_sha
-            ) && item
-                .repo(cx)
-                .is_some_and(|repo| repo.read(cx).id == intended_repo.read(cx).id)
+            ) && item.commit_file.as_ref() == Some(&path)
+                && item
+                    .repo(cx)
+                    .is_some_and(|repo| repo.read(cx).id == intended_repo.read(cx).id)
         });
         if let Some(existing) = existing {
             workspace.activate_item(&existing, true, true, window, cx);
@@ -283,11 +283,12 @@ impl BranchDiff {
 
         let workspace_handle = cx.entity();
         let branch_diff = cx.new(|cx| {
-            Self::new_for_commit(
+            Self::new_for_commit_file(
                 project,
                 workspace_handle,
                 intended_repo,
                 commit_sha,
+                path,
                 window,
                 cx,
             )
@@ -295,11 +296,12 @@ impl BranchDiff {
         workspace.add_item_to_active_pane(Box::new(branch_diff), None, true, window, cx);
     }
 
-    fn new_for_commit(
+    fn new_for_commit_file(
         project: Entity<Project>,
         workspace: Entity<Workspace>,
         repo: Entity<Repository>,
         commit_sha: SharedString,
+        path: RepoPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -314,19 +316,6 @@ impl BranchDiff {
                 cx,
             )
         });
-
-        let changed_files = {
-            let branch_diff = cx.weak_entity();
-            cx.new(|_| {
-                ChangedFiles::new(move |path, window, cx| {
-                    branch_diff
-                        .update(cx, |branch_diff, cx| {
-                            branch_diff.select_changed_file(path.clone(), window, cx)
-                        })
-                        .ok();
-                })
-            })
-        };
 
         let list_for_addon = list.clone();
         let diff = cx.new(|cx| {
@@ -349,60 +338,13 @@ impl BranchDiff {
                 cx,
             )
         });
-
-        let mut branch_diff = Self::from_diff(diff.clone(), project, workspace, cx);
-        branch_diff.changed_files = Some(changed_files);
-
-        let list_subscription = cx.subscribe(&list, |this, _, event, cx| {
-            if matches!(event, diff_buffer_list::BranchDiffEvent::FileListChanged) {
-                this.sync_commit_local_files(cx);
-            }
-        });
-        let diff_subscription = cx.subscribe(&diff, |this, _, event: &DiffMultibufferEvent, cx| {
-            if let DiffMultibufferEvent::SelectedPathChanged(path) = event
-                && let Some(changed_files) = &this.changed_files
-            {
-                changed_files.update(cx, |changed_files, cx| {
-                    changed_files.set_selected_path(path.clone(), cx);
-                });
-            }
-        });
-        branch_diff
-            ._navigator_subscriptions
-            .extend([list_subscription, diff_subscription]);
-        branch_diff.sync_commit_local_files(cx);
-        branch_diff
-    }
-
-    fn select_changed_file(&mut self, path: RepoPath, window: &mut Window, cx: &mut Context<Self>) {
-        self.diff.update(cx, |diff, cx| {
+        diff.update(cx, |diff, cx| {
             diff.set_selected_path(Some(path.clone()), window, cx);
         });
-        if let Some(changed_files) = &self.changed_files {
-            changed_files.update(cx, |changed_files, cx| {
-                changed_files.set_selected_path(Some(path), cx);
-            });
-        }
-    }
 
-    fn sync_commit_local_files(&mut self, cx: &mut Context<Self>) {
-        let Some(changed_files) = &self.changed_files else {
-            return;
-        };
-        let Some(statuses) = self.diff.read(cx).branch_diff().read(cx).statuses_by_path() else {
-            return;
-        };
-        let entries = statuses
-            .iter()
-            .map(|entry| {
-                ChangedFileEntry::from_path_and_status(entry.repo_path.clone(), entry.status)
-            })
-            .collect::<Vec<_>>();
-        changed_files.update(cx, |changed_files, cx| {
-            if changed_files.set_entries(entries) {
-                cx.notify();
-            }
-        });
+        let mut branch_diff = Self::from_diff(diff, project, workspace, cx);
+        branch_diff.commit_file = Some(path);
+        branch_diff
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -500,11 +442,10 @@ impl BranchDiff {
         });
         Self {
             diff,
-            changed_files: None,
+            commit_file: None,
             project,
             workspace: workspace.downgrade(),
             _diff_event_subscription: diff_event_subscription,
-            _navigator_subscriptions: Vec::new(),
         }
     }
 
@@ -603,7 +544,12 @@ impl Item for BranchDiff {
     type Event = EditorEvent;
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::GitBranch).color(Color::Muted))
+        let icon = if self.commit_file.is_some() {
+            IconName::Diff
+        } else {
+            IconName::GitBranch
+        };
+        Some(Icon::new(icon).color(Color::Muted))
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
@@ -630,6 +576,9 @@ impl Item for BranchDiff {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        if let Some(path) = &self.commit_file {
+            return path.as_unix_str().to_string().into();
+        }
         match self.diff_base(cx) {
             DiffBase::Merge { base_ref } => format!("Changes since {}", base_ref).into(),
             DiffBase::Commit { commit_sha } => format!("{} vs Local", short_sha(commit_sha)).into(),
@@ -700,11 +649,13 @@ impl Item for BranchDiff {
                 )
             }))),
             DiffBase::Commit { commit_sha } => {
-                let Some(repo) = repo else {
+                let (Some(repo), Some(path)) = (repo, self.commit_file.clone()) else {
                     return Task::ready(None);
                 };
                 Task::ready(Some(cx.new(|cx| {
-                    Self::new_for_commit(project, workspace, repo, commit_sha, window, cx)
+                    Self::new_for_commit_file(
+                        project, workspace, repo, commit_sha, path, window, cx,
+                    )
                 })))
             }
             DiffBase::Head | DiffBase::Index | DiffBase::Staged => Task::ready(None),
@@ -796,42 +747,11 @@ impl Item for BranchDiff {
 }
 
 impl Render for BranchDiff {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_commit_local = matches!(self.diff_base(cx), DiffBase::Commit { .. });
-        let content = if is_commit_local {
-            match &self.changed_files {
-                Some(changed_files) => {
-                    let navigator = render_changed_files(changed_files, window, cx);
-                    h_flex()
-                        .size_full()
-                        .child(
-                            v_flex()
-                                .w(px(280.))
-                                .h_full()
-                                .flex_shrink_0()
-                                .border_r_1()
-                                .border_color(cx.theme().colors().border_variant)
-                                .child(navigator),
-                        )
-                        .child(div().flex_1().min_w_0().h_full().child(self.diff.clone()))
-                        .into_any_element()
-                }
-                None => div()
-                    .size_full()
-                    .child(self.diff.clone())
-                    .into_any_element(),
-            }
-        } else {
-            div()
-                .size_full()
-                .child(self.diff.clone())
-                .into_any_element()
-        };
-
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .on_action(cx.listener(Self::review_diff))
-            .child(content)
+            .child(self.diff.clone())
     }
 }
 
@@ -1305,9 +1225,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_commit_local_branch_diff_navigates_single_files_and_follows_status(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_commit_local_opens_tree_panel_and_file_tabs(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -1351,35 +1269,57 @@ mod tests {
         let repository = project
             .read_with(cx, |project, cx| project.active_repository(cx))
             .expect("project should have a repository");
-        let branch_diff = cx.update(|window, cx| {
-            cx.new(|cx| {
-                BranchDiff::new_for_commit(
-                    project.clone(),
-                    workspace,
-                    repository,
-                    "selected".into(),
-                    window,
-                    cx,
-                )
-            })
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            crate::changed_files_panel::ChangedFilesPanel::show(
+                workspace,
+                project.clone(),
+                repository,
+                "selected".into(),
+                window,
+                cx,
+            );
+            workspace
+                .panel::<crate::changed_files_panel::ChangedFilesPanel>(cx)
+                .expect("comparison panel should exist")
         });
         cx.run_until_parked();
 
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(
+                panel.active_commit_sha().map(|sha| sha.to_string()),
+                Some("selected".to_string())
+            );
+            let changed_files = panel
+                .changed_files()
+                .expect("comparison should have a changed-file tree");
+            assert_eq!(changed_files.read(cx).entry_count(), 2);
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_file(
+                RepoPath::new("a.txt").expect("valid repository path"),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let branch_diff = workspace.update(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<BranchDiff>(cx)
+                .next()
+                .expect("selecting a file should open a diff tab")
+        });
         branch_diff.read_with(cx, |branch_diff, cx| {
             assert!(matches!(
                 branch_diff.diff_base(cx),
                 DiffBase::Commit { commit_sha } if commit_sha.as_ref() == "selected"
             ));
-            let changed_files = branch_diff
-                .changed_files
-                .as_ref()
-                .expect("commit-local view should have a navigator");
-            assert_eq!(changed_files.read(cx).entry_count(), 2);
             assert_eq!(
                 branch_diff
-                    .diff
-                    .read(cx)
-                    .selected_path()
+                    .commit_file
+                    .as_ref()
                     .map(|path| path.as_unix_str().to_string()),
                 Some("a.txt".to_string())
             );
@@ -1387,14 +1327,11 @@ mod tests {
                 branch_diff.diff.read(cx).excerpt_file_paths(cx),
                 vec!["a.txt".to_string()]
             );
-            assert_eq!(
-                branch_diff.tab_content_text(0, cx).as_ref(),
-                "selecte vs Local"
-            );
+            assert_eq!(branch_diff.tab_content_text(0, cx).as_ref(), "a.txt");
         });
 
-        branch_diff.update_in(cx, |branch_diff, window, cx| {
-            branch_diff.select_changed_file(
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_file(
                 RepoPath::new("b.txt").expect("valid repository path"),
                 window,
                 cx,
@@ -1402,28 +1339,15 @@ mod tests {
         });
         cx.run_until_parked();
 
-        branch_diff.read_with(cx, |branch_diff, cx| {
-            assert_eq!(
-                branch_diff
-                    .diff
-                    .read(cx)
-                    .selected_path()
-                    .map(|path| path.as_unix_str().to_string()),
-                Some("b.txt".to_string())
-            );
-            assert_eq!(
-                branch_diff.diff.read(cx).excerpt_file_paths(cx),
-                vec!["b.txt".to_string()]
-            );
-            let changed_files = branch_diff.changed_files.as_ref().unwrap();
-            assert_eq!(
-                changed_files
-                    .read(cx)
-                    .selected_path()
-                    .map(|path| path.as_unix_str().to_string()),
-                Some("b.txt".to_string())
-            );
+        let tab_titles = workspace.update(cx, |workspace, cx| {
+            let mut titles = workspace
+                .items_of_type::<BranchDiff>(cx)
+                .map(|branch_diff| branch_diff.read(cx).tab_content_text(0, cx).to_string())
+                .collect::<Vec<_>>();
+            titles.sort();
+            titles
         });
+        assert_eq!(tab_titles, ["a.txt", "b.txt"]);
 
         fs.insert_file(path!("/project/b.txt"), b"b commit\n".to_vec())
             .await;
@@ -1433,21 +1357,9 @@ mod tests {
         );
         cx.run_until_parked();
 
-        branch_diff.read_with(cx, |branch_diff, cx| {
-            let changed_files = branch_diff.changed_files.as_ref().unwrap();
+        panel.read_with(cx, |panel, cx| {
+            let changed_files = panel.changed_files().expect("comparison tree");
             assert_eq!(changed_files.read(cx).entry_count(), 1);
-            assert_eq!(
-                branch_diff
-                    .diff
-                    .read(cx)
-                    .selected_path()
-                    .map(|path| path.as_unix_str().to_string()),
-                Some("a.txt".to_string())
-            );
-            assert_eq!(
-                branch_diff.diff.read(cx).excerpt_file_paths(cx),
-                vec!["a.txt".to_string()]
-            );
         });
 
         fs.insert_file(path!("/project/a.txt"), b"a commit\n".to_vec())
@@ -1455,11 +1367,9 @@ mod tests {
         fs.set_status_for_repo(Path::new(path!("/project/.git")), &[]);
         cx.run_until_parked();
 
-        branch_diff.read_with(cx, |branch_diff, cx| {
-            let changed_files = branch_diff.changed_files.as_ref().unwrap();
+        panel.read_with(cx, |panel, cx| {
+            let changed_files = panel.changed_files().expect("comparison tree");
             assert_eq!(changed_files.read(cx).entry_count(), 0);
-            assert_eq!(branch_diff.diff.read(cx).selected_path(), None);
-            assert!(branch_diff.diff.read(cx).excerpt_file_paths(cx).is_empty());
         });
     }
 

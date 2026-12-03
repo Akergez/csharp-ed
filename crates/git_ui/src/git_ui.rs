@@ -32,6 +32,7 @@ use workspace::{
 };
 
 use crate::{
+    changed_files_panel::ChangedFilesPanel,
     commit_view::CommitView,
     git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
     solo_diff_view::SoloDiffView,
@@ -41,6 +42,7 @@ use crate::{
 pub mod branch_diff;
 pub mod branch_picker;
 mod changed_files;
+mod changed_files_panel;
 mod commit_context_menu;
 mod commit_modal;
 pub mod commit_tooltip;
@@ -116,6 +118,16 @@ pub fn init(cx: &mut App) {
         staged_diff::StagedDiff::register(workspace, cx);
         unstaged_diff::UnstagedDiff::register(workspace, cx);
         branch_diff::BranchDiff::register(workspace, cx);
+        workspace.register_action(
+            |workspace, _: &changed_files_panel::ToggleFocus, window, cx| {
+                workspace.toggle_panel_focus::<ChangedFilesPanel>(window, cx);
+            },
+        );
+        workspace.register_action(|workspace, _: &changed_files_panel::Toggle, window, cx| {
+            if !workspace.toggle_panel_focus::<ChangedFilesPanel>(window, cx) {
+                workspace.close_panel::<ChangedFilesPanel>(window, cx);
+            }
+        });
         CommitModal::register(workspace);
         git_panel::register(workspace);
         repository_selector::register(workspace);
@@ -1712,15 +1724,16 @@ mod view_commit_tests {
 
         workspace
             .update(cx, |workspace, _, cx| {
-                let branch_diff = workspace
-                    .items_of_type::<crate::branch_diff::BranchDiff>(cx)
-                    .next()
-                    .expect("a local comparison should be open");
-                assert!(matches!(
-                    branch_diff.read(cx).diff_base(cx),
-                    DiffBase::Commit { commit_sha }
-                        if commit_sha.as_ref() == selected_commit.to_string()
-                ));
+                let panel = workspace
+                    .panel::<crate::changed_files_panel::ChangedFilesPanel>(cx)
+                    .expect("a local comparison panel should be open");
+                assert_eq!(
+                    panel
+                        .read(cx)
+                        .active_commit_sha()
+                        .map(|sha| sha.to_string()),
+                    Some(selected_commit.to_string())
+                );
             })
             .expect("workspace should exist");
     }

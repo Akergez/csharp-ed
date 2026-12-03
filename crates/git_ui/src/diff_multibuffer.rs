@@ -49,12 +49,6 @@ struct BufferSubscriptions {
     _conflict_set_subscription: Option<Subscription>,
 }
 
-pub enum DiffMultibufferEvent {
-    /// The single-file presentation selected a different path, such as when the
-    /// previously selected path stopped differing.
-    SelectedPathChanged(Option<RepoPath>),
-}
-
 pub struct DiffMultibuffer {
     multibuffer: Entity<MultiBuffer>,
     branch_diff: Entity<diff_buffer_list::DiffBufferList>,
@@ -242,11 +236,6 @@ impl DiffMultibuffer {
 
     pub(crate) fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
         self.branch_diff.read(cx).diff_base()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn selected_path(&self) -> Option<&RepoPath> {
-        self.selected_path.as_ref()
     }
 
     pub(crate) fn set_selected_path(
@@ -835,11 +824,6 @@ impl DiffMultibuffer {
             if !list_was_loading {
                 this.pending_scroll.take();
             }
-            if single_file {
-                cx.emit(DiffMultibufferEvent::SelectedPathChanged(
-                    this.selected_path.clone(),
-                ));
-            }
             cx.notify();
         })?;
 
@@ -1000,7 +984,6 @@ impl DiffMultibuffer {
 }
 
 impl EventEmitter<EditorEvent> for DiffMultibuffer {}
-impl EventEmitter<DiffMultibufferEvent> for DiffMultibuffer {}
 
 impl Focusable for DiffMultibuffer {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
