@@ -128,7 +128,13 @@ impl DiffMultibuffer {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(multibuffer_capability);
+            let mut multibuffer = if single_file {
+                // Each file opens in its own tab, so an in-editor file header
+                // would just repeat the tab title.
+                MultiBuffer::without_headers(multibuffer_capability)
+            } else {
+                MultiBuffer::new(multibuffer_capability)
+            };
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -727,7 +733,12 @@ impl DiffMultibuffer {
                     } else {
                         entries.clear();
                     }
-                    this.selected_path = selected_target;
+                    // A tree-backed list can be empty while its first diff is
+                    // still loading. Keep the requested path so the file doesn't
+                    // fall back to the first entry once the list arrives.
+                    if selected_target.is_some() || !list_was_loading {
+                        this.selected_path = selected_target;
+                    }
                 }
 
                 previous_paths.retain(|path_key, _| !entries.contains_key(path_key));

@@ -7182,6 +7182,7 @@ dependencies = [
  "picker",
  "pretty_assertions",
  "project",
+ "project_panel",
  "prompt_store",
  "rand 0.9.4",
  "release_channel",

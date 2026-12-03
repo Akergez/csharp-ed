@@ -10,14 +10,42 @@ use gpui::{
     Styled, UniformListScrollHandle, WeakEntity, Window, prelude::*, px, uniform_list,
 };
 use project::git_store::CommitFile;
+use project_panel::project_panel_settings::ProjectPanelSettings;
+use settings::{ProjectPanelEntrySpacing, Settings as _};
 use std::rc::Rc;
 use ui::{
     DiffStat, Divider, Icon, IconButton, IconName, IconSize, IndentGuideColors, Label, LabelSize,
     ListItem, ListItemSpacing, Tooltip, WithScrollbar, prelude::*,
 };
 
-/// Indentation per tree level, matching the project panel's default.
-const TREE_INDENT: f32 = 20.0;
+/// Fallback indentation per tree level when the Project Panel settings are not
+/// registered (for example in isolated tests); matches their default.
+const DEFAULT_INDENT_SIZE: f32 = 20.0;
+
+/// Layout values taken from the Project Panel settings so changed-file rows use
+/// exactly the same indentation and spacing as the file tree.
+struct TreeMetrics {
+    indent_size: f32,
+    spacing: ListItemSpacing,
+}
+
+impl TreeMetrics {
+    fn new(cx: &App) -> Self {
+        match ProjectPanelSettings::try_get(cx) {
+            Some(settings) => Self {
+                indent_size: settings.indent_size,
+                spacing: match settings.entry_spacing {
+                    ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
+                    ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
+                },
+            },
+            None => Self {
+                indent_size: DEFAULT_INDENT_SIZE,
+                spacing: ListItemSpacing::Dense,
+            },
+        }
+    }
+}
 
 /// A single changed path shown in a changed-file navigator.
 #[derive(Clone)]
@@ -71,29 +99,31 @@ impl ChangedFileEntry {
         directory_label: Option<SharedString>,
         selected: bool,
         changed_files: WeakEntity<ChangedFiles>,
-        _cx: &App,
+        cx: &App,
     ) -> AnyElement {
         let file_name = self.file_name.clone();
         let dir_path = self.dir_path.clone();
+        let metrics = TreeMetrics::new(cx);
 
         ListItem::new(("changed-file", ix))
-            .spacing(ListItemSpacing::Dense)
+            .spacing(metrics.spacing)
             .indent_level(depth)
-            .indent_step_size(px(TREE_INDENT))
+            .indent_step_size(px(metrics.indent_size))
             .start_slot(git_status_icon(self.status))
             .child(
-                Label::new(file_name.clone())
-                    .size(LabelSize::Small)
-                    .truncate(),
+                h_flex()
+                    .h_6()
+                    .gap_1()
+                    .child(Label::new(file_name.clone()).single_line().truncate())
+                    .when_some(directory_label, |this, directory_label| {
+                        this.child(
+                            Label::new(directory_label)
+                                .single_line()
+                                .color(Color::Muted)
+                                .truncate_start(),
+                        )
+                    }),
             )
-            .when_some(directory_label, |this, directory_label| {
-                this.child(
-                    Label::new(directory_label)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .truncate_start(),
-                )
-            })
             .tooltip({
                 let meta = if dir_path.is_empty() {
                     file_name
@@ -168,31 +198,30 @@ impl ChangedFileDirectoryEntry {
     fn render(&self, ix: usize, changed_files: WeakEntity<ChangedFiles>, cx: &App) -> AnyElement {
         let path = self.path.clone();
         let expanded = self.expanded;
+        let metrics = TreeMetrics::new(cx);
         let folder_icon = FileIcons::get_folder_icon(expanded, path.as_std_path(), cx)
-            .map(|icon| {
-                Icon::from_path(icon)
-                    .size(IconSize::Small)
-                    .color(Color::Muted)
-            })
+            .map(|icon| Icon::from_path(icon).color(Color::Muted))
             .unwrap_or_else(|| {
                 let icon = if expanded {
                     IconName::FolderOpen
                 } else {
                     IconName::Folder
                 };
-                Icon::new(icon).size(IconSize::Small).color(Color::Muted)
+                Icon::new(icon).color(Color::Muted)
             });
 
         ListItem::new(("changed-file-dir", ix))
-            .spacing(ListItemSpacing::Dense)
+            .spacing(metrics.spacing)
             .indent_level(self.depth)
-            .indent_step_size(px(TREE_INDENT))
+            .indent_step_size(px(metrics.indent_size))
             .start_slot(folder_icon)
             .child(
-                Label::new(self.name.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate(),
+                h_flex().h_6().child(
+                    Label::new(self.name.clone())
+                        .single_line()
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
             )
             .tooltip({
                 let name = self.name.clone();
@@ -400,7 +429,7 @@ impl ChangedFiles {
         cx.notify();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn selected_path(&self) -> Option<&RepoPath> {
         self.selected_path.as_ref()
     }
@@ -508,6 +537,7 @@ impl ChangedFiles {
         cx: &mut App,
     ) -> AnyElement {
         let is_tree_view = self.view_mode.is_tree();
+        let metrics = TreeMetrics::new(cx);
         let flat_entries = Rc::new(self.entries.clone());
         let tree_entries = Rc::new(self.tree_entries.clone());
         let selected_path = self.selected_path.clone();
@@ -564,7 +594,7 @@ impl ChangedFiles {
         )
         .when(is_tree_view, |list| {
             list.with_decoration(
-                ui::indent_guides(px(TREE_INDENT), IndentGuideColors::panel(cx))
+                ui::indent_guides(px(metrics.indent_size), IndentGuideColors::panel(cx))
                     .with_left_offset(ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET - px(2.))
                     .with_compute_indents_fn(compute_entity, move |_, range, _window, _cx| {
                         range

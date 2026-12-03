@@ -11,7 +11,7 @@ use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use editor::{
     Addon, Editor, EditorEvent, HiddenDiffHunkRenderer, SplittableEditor,
-    actions::SendReviewToAgent,
+    actions::{OpenExcerpts, SendReviewToAgent},
 };
 use git::{
     repository::{DiffType, RepoPath},
@@ -475,6 +475,16 @@ impl BranchDiff {
         self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
 
+    fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff.update(cx, |diff, cx| {
+            diff.editor().update(cx, |editor, cx| {
+                editor.rhs_editor().update(cx, |editor, cx| {
+                    editor.open_excerpts(&OpenExcerpts, window, cx);
+                });
+            });
+        });
+    }
+
     fn set_merge_base(&mut self, base_ref: SharedString, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| {
             diff.branch_diff().update(cx, |branch_diff, cx| {
@@ -886,6 +896,15 @@ impl Render for BranchDiffToolbar {
             .calculate_changed_lines(cx);
         let diff_base = branch_diff.read(cx).diff_base(cx).clone();
         if let DiffBase::Commit { commit_sha } = &diff_base {
+            let open_file = branch_diff.read(cx).commit_file.clone().map(|path| {
+                let branch_diff = branch_diff.clone();
+                let meta: SharedString = path.as_unix_str().to_string().into();
+                Button::new("open-commit-local-file", "Open File")
+                    .tooltip(move |_, cx| Tooltip::with_meta("Open File", None, meta.clone(), cx))
+                    .on_click(move |_, window, cx| {
+                        branch_diff.update(cx, |branch_diff, cx| branch_diff.open_file(window, cx));
+                    })
+            });
             return h_flex()
                 .gap_1()
                 .child(
@@ -893,6 +912,7 @@ impl Render for BranchDiffToolbar {
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
+                .when_some(open_file, |this, open_file| this.child(open_file))
                 .into_any_element();
         }
         let DiffBase::Merge { base_ref } = diff_base else {
@@ -1328,7 +1348,33 @@ mod tests {
                 vec!["a.txt".to_string()]
             );
             assert_eq!(branch_diff.tab_content_text(0, cx).as_ref(), "a.txt");
+            assert!(
+                !branch_diff
+                    .diff
+                    .read(cx)
+                    .multibuffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .show_headers(),
+                "single-file diffs should not repeat the file name in an excerpt header"
+            );
         });
+
+        branch_diff.update_in(cx, |branch_diff, window, cx| {
+            branch_diff.open_file(window, cx);
+        });
+        cx.run_until_parked();
+        let opened_tabs = workspace.update(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<Editor>(cx)
+                .map(|editor| editor.read(cx).tab_content_text(0, cx).to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            opened_tabs,
+            ["a.txt".to_string()],
+            "the Open File action should open the selected diff file"
+        );
 
         panel.update_in(cx, |panel, window, cx| {
             panel.open_file(
@@ -1339,15 +1385,40 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let tab_titles = workspace.update(cx, |workspace, cx| {
-            let mut titles = workspace
+        let tab_details = workspace.update(cx, |workspace, cx| {
+            let mut details = workspace
                 .items_of_type::<BranchDiff>(cx)
-                .map(|branch_diff| branch_diff.read(cx).tab_content_text(0, cx).to_string())
+                .map(|branch_diff| {
+                    branch_diff.read_with(cx, |branch_diff, cx| {
+                        (
+                            branch_diff.tab_content_text(0, cx).to_string(),
+                            branch_diff
+                                .commit_file
+                                .as_ref()
+                                .map(|path| path.as_unix_str().to_string()),
+                            branch_diff.diff.read(cx).excerpt_file_paths(cx),
+                        )
+                    })
+                })
                 .collect::<Vec<_>>();
-            titles.sort();
-            titles
+            details.sort();
+            details
         });
-        assert_eq!(tab_titles, ["a.txt", "b.txt"]);
+        assert_eq!(
+            tab_details,
+            [
+                (
+                    "a.txt".to_string(),
+                    Some("a.txt".to_string()),
+                    vec!["a.txt".to_string()]
+                ),
+                (
+                    "b.txt".to_string(),
+                    Some("b.txt".to_string()),
+                    vec!["b.txt".to_string()]
+                ),
+            ]
+        );
 
         fs.insert_file(path!("/project/b.txt"), b"b commit\n".to_vec())
             .await;

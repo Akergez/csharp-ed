@@ -187,12 +187,12 @@ impl ChangedFilesPanel {
         cx.notify();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn active_commit_sha(&self) -> Option<&SharedString> {
         self.active.as_ref().map(|active| &active.commit_sha)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn changed_files(&self) -> Option<Entity<ChangedFiles>> {
         self.active
             .as_ref()

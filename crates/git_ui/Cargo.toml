@@ -47,6 +47,7 @@ multi_buffer.workspace = true
 notifications.workspace = true
 picker.workspace = true
 project.workspace = true
+project_panel.workspace = true
 prompt_store.workspace = true
 rand.workspace = true
 release_channel.workspace = true
