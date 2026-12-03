@@ -213,9 +213,9 @@ For attaching to a process, configure the debug configuration with
 ## Solution Explorer {#solution-explorer}
 
 Solution Explorer shows the logical structure of a `.sln` or `.slnx` file:
-solution folders, projects, nested and linked files, project references, and
-NuGet packages. It is a separate dockable panel and does not replace the
-file-based Project Panel.
+the solution itself as the root row, then solution folders, projects, nested
+and linked files, project references, and NuGet packages. It is a separate
+dockable panel and does not replace the file-based Project Panel.
 
 Open it with `ctrl-shift-alt-e` (`cmd-shift-alt-e` on macOS), from the status
 bar button, or by toggling it from the command palette.
@@ -239,7 +239,9 @@ is remembered per workspace. Changes made outside the editor, such as
 
 Activating a file opens it in the editor, `up`/`down` move the selection,
 `left`/`right` collapse or expand a node, `enter` opens the selected file, and
-`alt-r` reveals the active editor document in the tree.
+`alt-r` reveals the active editor document in the tree. The solution root row
+expands and collapses like a folder and is expanded when a solution is
+selected; collapsing it hides everything below it.
 
 Solution Explorer settings:
 
@@ -256,7 +258,6 @@ Solution Explorer settings:
   }
 }
 ```
-
 
 ### Managing projects and solution folders
 
@@ -343,24 +344,38 @@ the actual **Build**, **Run** and **Debug** arguments, so a project mapped from
 `Release|Any CPU` to `Debug|Any CPU` builds and launches from its `Debug`
 output instead of the solution-level configuration.
 
-The toolbar buttons run the startup project:
+Right-click the solution root row to build the whole solution with **Build
+solution**, or to run and debug its startup project. Right-click a project to
+build, run or debug that project instead; the solution-level **Build solution**
+entry does not appear in project menus. Run and Debug appear only when the
+target supports them. The panel tracks one active launch operation at a time;
+stop it or wait for it to finish before starting another. You can still run
+independent tasks through Zed's usual task UI.
 
-- **Build** runs `dotnet build` with the selected configuration, platform and
-  target framework; output appears in a task terminal.
+- **Build solution** runs `dotnet build` on the solution file with the selected
+  configuration and platform; output appears in a task terminal.
+- **Build** runs `dotnet build` for a project with the selected configuration,
+  platform and target framework; output appears in a task terminal.
 - **Run** first builds the project and starts `dotnet run --no-build` only when
   the build succeeded. A failed or cancelled build never starts an older
   binary.
-- **Debug** creates a `netcoredbg` launch scenario for the built assembly,
-  working directory and launch arguments. It uses the existing
+- **Debug** builds the project and resolves the actual `TargetPath` through the
+  dotnet locator before starting `netcoredbg`. It uses the existing
   `dap.netcoredbg` settings (binary path, arguments and environment) rather
   than a separate debugger mechanism.
-- **Stop** kills exactly the task started from Solution Explorer (including one
-  still waiting to start) or shuts down the whole debug session that this panel
-  started; it does not affect an unrelated terminal tab or a single thread.
-  Tasks and sessions that finish on their own clear the panel's active state, so
-  a later **Stop** never targets an operation that already ended. Cancel next to
-  an in-flight solution operation aborts it before the next write and reloads
-  the model from disk.
+- **Stop** appears in the context menu of the target that owns the active
+  operation, so the solution root row stops only solution-level operations. It
+  kills exactly that task (including one still waiting to start) or shuts down
+  the whole debug session; it does not affect an unrelated terminal tab or a
+  single thread. Tasks and sessions that finish on their own clear the panel's
+  active state, so a later **Stop** never targets an operation that already
+  ended.
+
+Operation failures appear in a Zed notification with an **Open Log** action.
+The solution tree, selection and expanded nodes stay available, so you can
+inspect the log and retry without reopening the panel. Build output remains in
+the task terminal. **Cancel** next to an in-flight solution edit is separate:
+it aborts that edit before the next write and reloads the model from disk.
 
 Unsupported project types stay in the tree with a diagnostic and only expose
 actions that are safe for them; file, reference and package operations are

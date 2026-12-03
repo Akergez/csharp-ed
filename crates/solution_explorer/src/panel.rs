@@ -7,13 +7,13 @@ use anyhow::Result;
 use db::kvp::KeyValueStore;
 use file_icons::FileIcons;
 use gpui::{
-    Action, App, AppContext as _, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, Pixels, Point, Render,
-    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
-    actions, anchored, deferred, div, px, uniform_list,
+    Action, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, Pixels, Point,
+    Render, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, WeakEntity,
+    Window, actions, anchored, deferred, div, px, uniform_list,
 };
 use project::{
-    Project,
+    Project, TaskSourceKind,
     debugger::session::{Session, SessionStateEvent},
     trusted_worktrees::{PathTrust, TrustedWorktrees},
 };
@@ -25,7 +25,8 @@ use solution::{
     SolutionStore, SolutionStoreEvent, auto_select, default_backend_dll, discover_solutions,
 };
 use task::{
-    BuildTaskDefinition, DebugScenario, SharedTaskContext, TaskContext, TaskId, TaskTemplate,
+    BuildTaskDefinition, DebugScenario, ResolvedTask, SharedTaskContext, ShellKind, TaskContext,
+    TaskId, TaskTemplate,
 };
 use terminal_view::terminal_panel::TerminalPanel;
 use ui::{
@@ -36,11 +37,31 @@ use util::ResultExt as _;
 use workspace::{
     OpenOptions, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
+    tasks::ScheduledTaskResult,
+    workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError},
 };
 
 use crate::settings::SolutionExplorerSettings;
 
 const SOLUTION_EXPLORER_KEY: &str = "SolutionExplorer";
+
+struct SolutionOperationError {
+    message: SharedString,
+}
+
+impl WorkspaceError for SolutionOperationError {
+    fn primary_message(&self) -> SharedString {
+        self.message.clone()
+    }
+
+    fn primary_action(&self) -> ErrorAction {
+        ErrorAction::new("Open Log", workspace::OpenLog)
+    }
+
+    fn severity(&self) -> ErrorSeverity {
+        ErrorSeverity::Error
+    }
+}
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 struct PersistedSelection {
@@ -116,6 +137,36 @@ fn new_input(
     let input = cx.new(|cx| InputField::new(window, cx, placeholder));
     input.update(cx, |input, cx| input.set_text(value, window, cx));
     input
+}
+
+/// Id of the synthetic solution root row. The backend model has no solution
+/// node, so the panel owns this row, keeps it out of mutations and never sends
+/// it to the backend.
+fn solution_root_id() -> NodeId {
+    NodeId::new("solution:root")
+}
+
+fn is_solution_root(id: &NodeId) -> bool {
+    id == &solution_root_id()
+}
+
+/// Expansion state a freshly selected solution starts with: the synthetic root
+/// is expanded so its projects are visible.
+fn initial_expanded() -> HashSet<NodeId> {
+    HashSet::from([solution_root_id()])
+}
+
+/// Expands the synthetic solution root and every ancestor of `id`, so a
+/// revealed node is never hidden under a collapsed solution.
+fn expand_path_to(
+    snapshot: &solution::SolutionSnapshot,
+    id: &NodeId,
+    expanded: &mut HashSet<NodeId>,
+) {
+    expanded.insert(solution_root_id());
+    if let Some(ancestors) = snapshot.ancestors_of(id) {
+        expanded.extend(ancestors);
+    }
 }
 
 fn activation_effect(row: &Row) -> Activation {
@@ -250,6 +301,59 @@ enum FormAction {
     SelectTargetFramework,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationKind {
+    Build,
+    Run,
+    Debug,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OperationTarget {
+    Solution,
+    Project(NodeId),
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedOperation {
+    target: OperationTarget,
+    generation: u64,
+    name: String,
+    path: PathBuf,
+    working_directory: PathBuf,
+    configuration: String,
+    platform: String,
+    target_framework: Option<String>,
+    launch_target: Option<solution::LaunchTarget>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ContextAction {
+    Form(FormAction),
+    Launch {
+        kind: OperationKind,
+        target: OperationTarget,
+    },
+    Stop(OperationTarget),
+}
+
+enum ActiveLaunchHandle {
+    Pending,
+    Terminal(TaskId),
+    Debug {
+        session: Entity<Session>,
+        _subscription: Subscription,
+    },
+}
+
+struct ActiveLaunchOperation {
+    id: u64,
+    target: OperationTarget,
+    kind: OperationKind,
+    phase: OperationKind,
+    handle: ActiveLaunchHandle,
+}
+
 struct DeployedContextMenu {
     menu: Entity<ContextMenu>,
     position: Point<Pixels>,
@@ -268,17 +372,14 @@ pub struct SolutionExplorer {
     expanded: HashSet<NodeId>,
     selected: Option<NodeId>,
     status_message: Option<String>,
-    operation_log: Vec<SharedString>,
-    show_log: bool,
     confirmation: Option<Confirmation>,
     form: Option<Form>,
     context_menu: Option<DeployedContextMenu>,
     active_operation: Option<SharedString>,
     pending_restore: Option<(PathBuf, Vec<String>)>,
     last_trashed: bool,
-    debug_session: Option<Entity<Session>>,
-    debug_subscription: Option<Subscription>,
-    active_terminal_task: Option<TaskId>,
+    active_launch: Option<ActiveLaunchOperation>,
+    next_launch_operation_id: u64,
     discovering: bool,
     stale_selection: bool,
     scroll_handle: UniformListScrollHandle,
@@ -286,6 +387,108 @@ pub struct SolutionExplorer {
 }
 
 impl SolutionExplorer {
+    fn report_operation_error(&mut self, message: &str, details: &str, cx: &mut Context<Self>) {
+        log::error!("Solution Explorer: {details}");
+        if self.active_launch.is_none() {
+            self.active_operation = None;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_error(
+                SolutionOperationError {
+                    message: SharedString::from(message.to_string()),
+                },
+                cx,
+            );
+        });
+    }
+
+    fn begin_launch_operation(
+        &mut self,
+        target: OperationTarget,
+        kind: OperationKind,
+        label: SharedString,
+    ) -> std::result::Result<u64, String> {
+        if self.active_launch.is_some() {
+            return Err(
+                "Another Solution Explorer operation is running. Stop it before starting a new one."
+                    .into(),
+            );
+        }
+        let operation_id = self
+            .next_launch_operation_id
+            .checked_add(1)
+            .ok_or_else(|| "No operation IDs are available.".to_string())?;
+        self.next_launch_operation_id = operation_id;
+        self.active_launch = Some(ActiveLaunchOperation {
+            id: operation_id,
+            target,
+            kind,
+            phase: if kind == OperationKind::Run {
+                OperationKind::Build
+            } else {
+                kind
+            },
+            handle: ActiveLaunchHandle::Pending,
+        });
+        self.active_operation = Some(label);
+        Ok(operation_id)
+    }
+
+    fn launch_operation_is_active(&self, operation_id: u64) -> bool {
+        self.active_launch
+            .as_ref()
+            .is_some_and(|operation| operation.id == operation_id)
+    }
+
+    fn set_launch_task(
+        &mut self,
+        operation_id: u64,
+        task_id: TaskId,
+        phase: OperationKind,
+    ) -> bool {
+        let Some(operation) = self.active_launch.as_mut() else {
+            return false;
+        };
+        if operation.id != operation_id {
+            return false;
+        }
+        operation.phase = phase;
+        operation.handle = ActiveLaunchHandle::Terminal(task_id);
+        true
+    }
+
+    fn set_launch_debug_session(
+        &mut self,
+        operation_id: u64,
+        session: Entity<Session>,
+        subscription: Subscription,
+    ) -> bool {
+        let Some(operation) = self.active_launch.as_mut() else {
+            return false;
+        };
+        if operation.id != operation_id {
+            return false;
+        }
+        operation.phase = OperationKind::Debug;
+        operation.handle = ActiveLaunchHandle::Debug {
+            session,
+            _subscription: subscription,
+        };
+        true
+    }
+
+    fn complete_launch_operation(&mut self, operation_id: u64) -> bool {
+        if !self.launch_operation_is_active(operation_id) {
+            return false;
+        }
+        self.active_launch = None;
+        self.active_operation = None;
+        true
+    }
+
     pub async fn load(
         workspace: WeakEntity<Workspace>,
         mut cx: gpui::AsyncWindowContext,
@@ -327,16 +530,14 @@ impl SolutionExplorer {
                         |this, store, event: &SolutionStoreEvent, cx| {
                             match event {
                                 SolutionStoreEvent::OperationFailed(message) => {
-                                    this.operation_log.push(SharedString::from(message.clone()));
-                                    this.show_log = true;
+                                    this.report_operation_error(message, message, cx);
                                     this.active_operation = None;
                                     this.last_trashed = store.read(cx).can_restore_trashed();
                                 }
-                                SolutionStoreEvent::OperationApplied(steps) => {
-                                    for step in steps {
-                                        this.operation_log.push(SharedString::from(step.clone()));
+                                SolutionStoreEvent::OperationApplied(_) => {
+                                    if this.active_launch.is_none() {
+                                        this.active_operation = None;
                                     }
-                                    this.active_operation = None;
                                     this.last_trashed = store.read(cx).can_restore_trashed();
                                     if let Some((path, sources)) = this.pending_restore.take() {
                                         this.restore_in_background(path, sources, cx);
@@ -404,17 +605,14 @@ impl SolutionExplorer {
             expanded: HashSet::new(),
             selected: None,
             status_message,
-            operation_log: Vec::new(),
-            show_log: false,
             confirmation: None,
             form: None,
             context_menu: None,
             active_operation: None,
             pending_restore: None,
             last_trashed: false,
-            debug_session: None,
-            debug_subscription: None,
-            active_terminal_task: None,
+            active_launch: None,
+            next_launch_operation_id: 0,
             discovering,
             stale_selection: false,
             scroll_handle: UniformListScrollHandle::new(),
@@ -462,7 +660,7 @@ impl SolutionExplorer {
             return;
         };
         self.status_message = None;
-        self.expanded.clear();
+        self.expanded = initial_expanded();
         self.selected = None;
         self.stale_selection = false;
         self.persist_selection(cx);
@@ -653,11 +851,7 @@ impl SolutionExplorer {
         };
 
         let id = node.id.clone();
-        if let Some(ancestors) = snapshot.ancestors_of(&id) {
-            for ancestor in ancestors {
-                self.expanded.insert(ancestor);
-            }
-        }
+        expand_path_to(snapshot, &id, &mut self.expanded);
         self.selected = Some(id.clone());
         self.stale_selection = false;
         self.rebuild_rows(cx);
@@ -698,6 +892,31 @@ impl SolutionExplorer {
 
     fn snapshot(&self, cx: &App) -> Option<Arc<SolutionSnapshot>> {
         self.store.as_ref()?.read(cx).snapshot().cloned()
+    }
+
+    fn operation_input(&self, cx: &App) -> Option<(Arc<SolutionSnapshot>, SolutionSelection)> {
+        let store = self.store.as_ref()?.read(cx);
+        Some((store.snapshot()?.clone(), store.selection().clone()))
+    }
+
+    fn ensure_launch_allowed(&self, cx: &mut Context<Self>) -> std::result::Result<(), String> {
+        if !self.project.read(cx).is_local() {
+            return Err("Solution Explorer cannot run projects in a remote workspace.".into());
+        }
+        let worktree_id = self
+            .worktree_id
+            .ok_or_else(|| "Open a local worktree before running a project.".to_string())?;
+        let trusted = TrustedWorktrees::try_get_global(cx)
+            .ok_or_else(|| "Workspace trust is not initialized.".to_string())?;
+        let worktree_store = self.project.read(cx).worktree_store();
+        let allowed = trusted.update(cx, |trusted, cx| {
+            trusted.can_trust(&worktree_store, worktree_id, cx)
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err("Trust this workspace before running MSBuild or dotnet.".into())
+        }
     }
 
     fn selected_node(&self, cx: &App) -> Option<SolutionNode> {
@@ -1543,9 +1762,8 @@ impl SolutionExplorer {
                         }
                     }
                     Err(error) => {
-                        this.operation_log
-                            .push(SharedString::from(format!("NuGet search failed: {error}")));
-                        this.show_log = true;
+                        let message = format!("NuGet search failed: {error}");
+                        this.report_operation_error(&message, &message, cx);
                     }
                 }
                 cx.notify();
@@ -1976,9 +2194,19 @@ impl SolutionExplorer {
         cx: &mut Context<Self>,
     ) {
         self.selected = Some(id.clone());
-        let Some(snapshot) = self.snapshot(cx) else {
+        let Some((snapshot, selection)) = self.operation_input(cx) else {
             return;
         };
+        if is_solution_root(&id) {
+            let active_target = self
+                .active_launch
+                .as_ref()
+                .map(|operation| operation.target.clone());
+            let (title, items) =
+                solution_root_context_menu(&snapshot, &selection, active_target.as_ref());
+            self.deploy_context_menu(title, items, position, window, cx);
+            return;
+        }
         let Some(node) = snapshot.node(&id) else {
             return;
         };
@@ -2185,6 +2413,32 @@ impl SolutionExplorer {
         items.push(("Delete".into(), FormAction::DeleteSelected));
 
         let title = SharedString::from(node.name.clone());
+        let mut context_items = if node.kind == NodeKind::Project {
+            let target = OperationTarget::Project(id.clone());
+            let active_target = self
+                .active_launch
+                .as_ref()
+                .map(|operation| operation.target.clone());
+            launch_context_actions(&snapshot, &selection, target, active_target.as_ref())
+        } else {
+            Vec::new()
+        };
+        context_items.extend(
+            items
+                .into_iter()
+                .map(|(label, action)| (label, ContextAction::Form(action))),
+        );
+        self.deploy_context_menu(title, context_items, position, window, cx);
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        title: SharedString,
+        items: Vec<(SharedString, ContextAction)>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let focus_handle = self.focus_handle.clone();
         let this = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, move |menu, _window, _cx| {
@@ -2214,6 +2468,24 @@ impl SolutionExplorer {
     }
 
     fn handle_context_action(
+        &mut self,
+        action: ContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextAction::Form(action) => self.handle_form_action(action, window, cx),
+            ContextAction::Launch { kind, target } => {
+                self.start_operation(target, kind, window, cx);
+            }
+            ContextAction::Stop(target) => {
+                self.stop_launch_operation(&target, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_form_action(
         &mut self,
         action: FormAction,
         window: &mut Window,
@@ -2620,309 +2892,323 @@ impl SolutionExplorer {
             .into_any_element()
     }
 
-    fn build_settings(&self, cx: &App) -> (String, String, Option<String>) {
-        let store = self.store.as_ref().map(|store| store.read(cx));
-        let selection = store.as_ref().map(|store| store.selection().clone());
-        let snapshot = store.as_ref().and_then(|store| store.snapshot());
-        let configuration = selection
-            .as_ref()
-            .and_then(|selection| selection.configuration.clone())
-            .or_else(|| snapshot.and_then(|snapshot| snapshot.configurations.first().cloned()))
-            .unwrap_or_else(|| "Debug".to_string());
-        let platform = selection
-            .as_ref()
-            .and_then(|selection| selection.platform.clone())
-            .or_else(|| snapshot.and_then(|snapshot| snapshot.platforms.first().cloned()))
-            .unwrap_or_else(|| "Any CPU".to_string());
-        let target_framework = selection.and_then(|selection| selection.target_framework);
-        (configuration, platform, target_framework)
-    }
-
-    fn project_build_settings(
-        &self,
-        project_id: &NodeId,
-        cx: &App,
-    ) -> (String, String, Option<String>) {
-        let (mut configuration, mut platform, target_framework) = self.build_settings(cx);
-        if let Some(target) = self.snapshot(cx).and_then(|snapshot| {
-            snapshot
-                .launch_targets
-                .iter()
-                .find(|target| {
-                    &target.project_id == project_id
-                        && target_framework
-                            .as_deref()
-                            .map(|framework| target.target_framework.as_deref() == Some(framework))
-                            .unwrap_or(true)
-                })
-                .cloned()
-        }) {
-            configuration = target.configuration.unwrap_or(configuration);
-            platform = target.platform.unwrap_or(platform);
-        }
-        (configuration, platform, target_framework)
-    }
-
-    fn startup_project(&self, cx: &App) -> Option<SolutionNode> {
-        let snapshot = self.snapshot(cx)?;
-        let store = self.store.as_ref()?.read(cx);
-        let selected_project = self
-            .selected
-            .as_ref()
-            .and_then(|id| Self::project_for_node(&snapshot, id))
-            .cloned();
-        store
-            .selection()
-            .startup_project
-            .clone()
-            .and_then(|id| Self::project_for_node(&snapshot, &id).cloned())
-            .or(selected_project)
-            .or_else(|| snapshot.all_projects().next().cloned())
-    }
-
-    fn spawn_dotnet(
-        &mut self,
-        label: impl Into<String>,
-        args: Vec<String>,
-        cwd: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(
-        TaskId,
-        Task<Option<anyhow::Result<std::process::ExitStatus>>>,
-    )> {
+    fn resolve_dotnet_task(label: String, args: Vec<String>, cwd: PathBuf) -> Result<ResolvedTask> {
         let template = TaskTemplate {
-            label: label.into(),
+            label,
             command: "dotnet".to_string(),
-            args,
+            args: task_shell_arguments(args, ShellKind::system())?,
             cwd: Some(cwd.to_string_lossy().into_owned()),
             ..TaskTemplate::default()
         };
-        let resolved = template.resolve_task("solution-explorer", &TaskContext::default())?;
-        let spawn = resolved.resolved;
-        let task_id = spawn.id.clone();
-        let workspace = self.workspace.upgrade()?;
-        self.active_terminal_task = Some(task_id.clone());
-        let task = workspace.update(cx, |workspace, cx| {
-            workspace.spawn_in_terminal(spawn, window, cx)
-        });
-        Some((task_id, task))
+        template
+            .resolve_task("solution-explorer", &TaskContext::default())
+            .ok_or_else(|| anyhow::anyhow!("the dotnet task could not be resolved"))
     }
 
-    fn finish_task(
+    fn schedule_dotnet(
         &mut self,
-        label: impl Into<SharedString>,
-        task_id: TaskId,
-        task: Task<Option<anyhow::Result<std::process::ExitStatus>>>,
+        resolved_task: ResolvedTask,
+        operation_id: u64,
+        phase: OperationKind,
+        on_complete: impl FnOnce(ScheduledTaskResult, &mut AsyncWindowContext) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TaskId> {
+        let task_id = resolved_task.resolved.id.clone();
+        if !self.set_launch_task(operation_id, task_id.clone(), phase) {
+            return Err(anyhow::anyhow!(
+                "the operation is no longer active; the task was not scheduled"
+            ));
+        }
+        let workspace = self
+            .workspace
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the workspace is no longer available"))?;
+        workspace.update(cx, |workspace, cx| {
+            workspace.schedule_resolved_task_with_completion(
+                TaskSourceKind::UserInput,
+                resolved_task,
+                false,
+                on_complete,
+                window,
+                cx,
+            );
+        });
+        Ok(task_id)
+    }
+
+    fn finish_scheduled_operation(
+        &mut self,
+        label: &str,
+        operation_id: u64,
+        result: ScheduledTaskResult,
         cx: &mut Context<Self>,
     ) {
-        let label = label.into();
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let status = match outcome {
-                Some(Ok(status)) if status.success() => "finished successfully".to_string(),
-                Some(Ok(status)) => format!("exited with code {:?}", status.code()),
-                Some(Err(error)) => format!("failed to start: {error}"),
-                None => "was cancelled".to_string(),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.operation_log
-                    .push(SharedString::from(format!("{label} {status}")));
-                if this.active_terminal_task.as_ref() == Some(&task_id) {
-                    this.active_terminal_task = None;
-                    this.active_operation = None;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn build_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.startup_project(cx) else {
-            self.status_message = Some("Select a project to build.".into());
-            cx.notify();
+        if !self.complete_launch_operation(operation_id) {
             return;
-        };
-        let Some(project_path) = project.physical_path.clone() else {
-            return;
-        };
-        let (configuration, platform, target_framework) =
-            self.project_build_settings(&project.id, cx);
-        let root = self.worktree_root.clone().unwrap_or_default();
-        let args = build_arguments(
-            &project_path,
-            &configuration,
-            &platform,
-            target_framework.as_deref(),
-        );
-        let label = format!("Build {}", project.name);
-        self.mark_active(label.clone());
-        if let Some((task_id, task)) = self.spawn_dotnet(label.clone(), args, root, window, cx) {
-            self.finish_task(label, task_id, task, cx);
-        } else {
-            self.active_operation = None;
+        }
+        match result {
+            ScheduledTaskResult::Success | ScheduledTaskResult::Cancelled => {}
+            ScheduledTaskResult::Failure => {
+                let message = format!("{label} failed. See the task terminal for details.");
+                self.report_operation_error(&message, &message, cx);
+            }
+            ScheduledTaskResult::SpawnFailed => {
+                let message = format!("{label} could not be started. See the log for details.");
+                self.report_operation_error(&message, &message, cx);
+            }
         }
         cx.notify();
     }
 
-    fn run_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.startup_project(cx) else {
-            self.status_message = Some("Select a project to run.".into());
-            cx.notify();
-            return;
+    fn start_operation(
+        &mut self,
+        target: OperationTarget,
+        kind: OperationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = match kind {
+            OperationKind::Build => "Build",
+            OperationKind::Run => "Run",
+            OperationKind::Debug => "Debug",
         };
-        let Some(snapshot) = self.snapshot(cx) else {
-            return;
-        };
-        let (configuration, platform, target_framework) = self.build_settings(cx);
-        let target = snapshot
-            .launch_targets
-            .iter()
-            .find(|target| {
-                target.project_id == project.id
-                    && target_framework
-                        .as_deref()
-                        .map(|tfm| target.target_framework.as_deref() == Some(tfm))
-                        .unwrap_or(true)
-            })
-            .cloned();
-        let Some(target) = target else {
-            self.status_message = Some(format!(
-                "{} is not a runnable project; select a console or executable project.",
-                project.name
-            ));
-            cx.notify();
-            return;
-        };
-        if !target.is_runnable {
-            self.status_message = Some(format!(
-                "{} has no entry point; choose a runnable project.",
-                project.name
-            ));
-            cx.notify();
+        if let Err(error) = self.ensure_launch_allowed(cx) {
+            self.report_operation_error(&format!("{action} failed"), &error, cx);
             return;
         }
-        let configuration = target.configuration.clone().unwrap_or(configuration);
-        let platform = target.platform.clone().unwrap_or(platform);
-        let Some(project_path) = project.physical_path.clone() else {
+        let Some((snapshot, selection)) = self.operation_input(cx) else {
+            self.report_operation_error(
+                &format!("{action} failed: no solution model is loaded."),
+                "The operation could not start without a solution model.",
+                cx,
+            );
             return;
         };
-        let root = self.worktree_root.clone().unwrap_or_default();
-        let build_args = build_arguments(
-            &project_path,
-            &configuration,
-            &platform,
-            target.target_framework.as_deref(),
+        let operation = match resolve_operation_target(&snapshot, &selection, target, kind) {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.report_operation_error(&format!("{action} failed"), &error, cx);
+                return;
+            }
+        };
+        log::debug!(
+            "Starting {action} for {:?} at solution generation {}",
+            operation.target,
+            operation.generation
         );
-        let label = format!("Run {}", project.name);
-        self.mark_active(label.clone());
-        let Some((build_task_id, build_task)) = self.spawn_dotnet(
-            format!("Build {}", project.name),
-            build_args,
-            root.clone(),
+        match kind {
+            OperationKind::Build => self.start_build(operation, window, cx),
+            OperationKind::Run => self.start_run(operation, window, cx),
+            OperationKind::Debug => self.start_debug(operation, window, cx),
+        }
+    }
+
+    fn start_build(
+        &mut self,
+        operation: ResolvedOperation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let args = build_arguments(
+            &operation.path,
+            &operation.configuration,
+            &operation.platform,
+            operation.target_framework.as_deref(),
+        );
+        let label = SharedString::from(format!("Build {}", operation.name));
+        let resolved_task = match Self::resolve_dotnet_task(
+            label.to_string(),
+            args,
+            operation.working_directory.clone(),
+        ) {
+            Ok(resolved_task) => resolved_task,
+            Err(error) => {
+                let message = format!("{label} failed to start: {error:#}");
+                self.report_operation_error(&message, &message, cx);
+                return;
+            }
+        };
+        let operation_id = match self.begin_launch_operation(
+            operation.target,
+            OperationKind::Build,
+            label.clone(),
+        ) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                self.report_operation_error("Build failed", &error, cx);
+                return;
+            }
+        };
+        let panel = cx.weak_entity();
+        let callback_label = label.clone();
+        if let Err(error) = self.schedule_dotnet(
+            resolved_task,
+            operation_id,
+            OperationKind::Build,
+            move |result, cx| {
+                panel
+                    .update_in(cx, |this, _, cx| {
+                        this.finish_scheduled_operation(&callback_label, operation_id, result, cx);
+                    })
+                    .log_err();
+            },
             window,
             cx,
-        ) else {
-            self.active_operation = None;
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let succeeded = matches!(build_task.await, Some(Ok(status)) if status.success());
-            this.update_in(cx, |this, window, cx| {
-                if !succeeded {
-                    if this.active_terminal_task.as_ref() == Some(&build_task_id) {
-                        this.active_terminal_task = None;
-                    }
-                    this.active_operation = None;
-                    this.operation_log.push(SharedString::from(
-                        "Run cancelled: the required build did not succeed.",
-                    ));
-                    this.show_log = true;
-                    cx.notify();
-                    return;
-                }
-                let args = run_arguments(
-                    &project_path,
-                    &configuration,
-                    &platform,
-                    target.target_framework.as_deref(),
-                    &target.arguments,
-                );
-                if let Some((task_id, task)) =
-                    this.spawn_dotnet(label.clone(), args, root, window, cx)
-                {
-                    this.finish_task(label.clone(), task_id, task, cx);
-                } else {
-                    this.active_operation = None;
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        ) {
+            self.complete_launch_operation(operation_id);
+            let message = format!("{label} failed to start: {error:#}");
+            self.report_operation_error(&message, &message, cx);
+        }
         cx.notify();
     }
 
-    fn debug_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.startup_project(cx) else {
-            self.status_message = Some("Select a project to debug.".into());
-            cx.notify();
+    fn start_run(
+        &mut self,
+        operation: ResolvedOperation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = operation.launch_target.clone() else {
+            self.report_operation_error(
+                "Run failed: the launch target is unavailable.",
+                "Run target resolution returned no launch target.",
+                cx,
+            );
             return;
         };
-        let Some(snapshot) = self.snapshot(cx) else {
-            return;
-        };
-        let (configuration, platform, target_framework) = self.build_settings(cx);
-        let target = snapshot
-            .launch_targets
-            .iter()
-            .find(|target| {
-                target.project_id == project.id
-                    && target_framework
-                        .as_deref()
-                        .map(|tfm| target.target_framework.as_deref() == Some(tfm))
-                        .unwrap_or(true)
-            })
-            .cloned();
-        let Some(target) = target.filter(|target| target.is_runnable) else {
-            self.status_message = Some(format!(
-                "{} is not a runnable project; choose a console or executable project.",
-                project.name
-            ));
-            cx.notify();
-            return;
-        };
-        let configuration = target.configuration.clone().unwrap_or(configuration);
-        let platform = target.platform.clone().unwrap_or(platform);
-        let Some(project_path) = project.physical_path.clone() else {
-            return;
-        };
-        let root = self.worktree_root.clone().unwrap_or_default();
         let build_args = build_arguments(
-            &project_path,
-            &configuration,
-            &platform,
-            target.target_framework.as_deref(),
+            &operation.path,
+            &operation.configuration,
+            &operation.platform,
+            operation.target_framework.as_deref(),
         );
-        let build_template = TaskTemplate {
-            label: format!("Build {}", project.name),
-            command: "dotnet".to_string(),
-            args: build_args,
-            cwd: Some(root.to_string_lossy().into_owned()),
-            ..TaskTemplate::default()
+        let run_args = run_arguments(
+            &operation.path,
+            &operation.configuration,
+            &operation.platform,
+            operation.target_framework.as_deref(),
+            &target.arguments,
+        );
+        let label = SharedString::from(format!("Run {}", operation.name));
+        let build_task = match Self::resolve_dotnet_task(
+            format!("Build {}", operation.name),
+            build_args,
+            operation.working_directory.clone(),
+        ) {
+            Ok(task) => task,
+            Err(error) => {
+                let message = format!("{label} failed to start its build: {error:#}");
+                self.report_operation_error(&message, &message, cx);
+                return;
+            }
         };
-        let scenario = DebugScenario {
-            adapter: "netcoredbg".into(),
-            label: format!("Debug {}", project.name).into(),
-            build: Some(BuildTaskDefinition::Template {
-                task_template: build_template,
-                locator_name: None,
-            }),
-            config: launch_request_config(&target, &root),
-            tcp_connection: None,
+        let run_task = match Self::resolve_dotnet_task(
+            label.to_string(),
+            run_args,
+            operation.working_directory,
+        ) {
+            Ok(task) => task,
+            Err(error) => {
+                let message = format!("{label} failed to start: {error:#}");
+                self.report_operation_error(&message, &message, cx);
+                return;
+            }
         };
-        self.mark_active(format!("Debug {}", project.name));
+        let operation_id = match self.begin_launch_operation(
+            operation.target,
+            OperationKind::Run,
+            label.clone(),
+        ) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                self.report_operation_error("Run failed", &error, cx);
+                return;
+            }
+        };
+        let panel = cx.weak_entity();
+        let callback_label = label.clone();
+        if let Err(error) = self.schedule_dotnet(
+            build_task,
+            operation_id,
+            OperationKind::Build,
+            move |result, cx| {
+                panel
+                    .update_in(cx, |this, window, cx| {
+                        if !this.launch_operation_is_active(operation_id) {
+                            return;
+                        }
+                        if result != ScheduledTaskResult::Success {
+                            this.finish_scheduled_operation(
+                                &callback_label,
+                                operation_id,
+                                result,
+                                cx,
+                            );
+                            return;
+                        }
+                        let panel = cx.weak_entity();
+                        let callback_label = callback_label.clone();
+                        if let Err(error) = this.schedule_dotnet(
+                            run_task,
+                            operation_id,
+                            OperationKind::Run,
+                            move |result, cx| {
+                                panel
+                                    .update_in(cx, |this, _, cx| {
+                                        this.finish_scheduled_operation(
+                                            &callback_label,
+                                            operation_id,
+                                            result,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            },
+                            window,
+                            cx,
+                        ) {
+                            this.complete_launch_operation(operation_id);
+                            let message = format!("Run failed to start: {error:#}");
+                            this.report_operation_error(&message, &message, cx);
+                        }
+                    })
+                    .log_err();
+            },
+            window,
+            cx,
+        ) {
+            self.complete_launch_operation(operation_id);
+            let message = format!("{label} failed to start its build: {error:#}");
+            self.report_operation_error(&message, &message, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_debug(
+        &mut self,
+        operation: ResolvedOperation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scenario = match debug_scenario(&operation) {
+            Ok(scenario) => scenario,
+            Err(error) => {
+                self.report_operation_error("Debug failed", &error, cx);
+                return;
+            }
+        };
+        let operation_id = match self.begin_launch_operation(
+            operation.target.clone(),
+            OperationKind::Debug,
+            SharedString::from(format!("Debug {}", operation.name)),
+        ) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                self.report_operation_error("Debug failed", &error, cx);
+                return;
+            }
+        };
         let worktree_id = self.worktree_id;
         let session = self.workspace.upgrade().and_then(|workspace| {
             workspace.update(cx, |workspace, cx| {
@@ -2940,69 +3226,92 @@ impl SolutionExplorer {
             })
         });
         if let Some(session) = session {
-            self.debug_subscription = Some(cx.subscribe(&session, {
-                let session = session.clone();
-                move |this, _, event: &SessionStateEvent, cx| {
-                    if matches!(event, SessionStateEvent::Shutdown(_))
-                        && this.debug_session.as_ref() == Some(&session)
-                    {
-                        this.debug_session = None;
-                        this.operation_log
-                            .push(SharedString::from("Debug session finished."));
-                        cx.notify();
+            let subscription = cx.subscribe(
+                &session,
+                move |this, session, event: &SessionStateEvent, cx| {
+                    if matches!(event, SessionStateEvent::Shutdown(_)) {
+                        let was_building = session.read(cx).is_building();
+                        this.handle_debug_shutdown(operation_id, was_building, cx);
                     }
-                }
-            }));
-            self.debug_session = Some(session);
+                },
+            );
+            self.set_launch_debug_session(operation_id, session, subscription);
         } else {
-            self.status_message = Some("The debug session could not be started.".into());
-            self.debug_subscription = None;
+            self.complete_launch_operation(operation_id);
+            let message = format!(
+                "Debug {} failed: the session could not be started.",
+                operation.name
+            );
+            self.report_operation_error(&message, &message, cx);
         }
-        self.active_operation = None;
         cx.notify();
     }
 
-    fn stop_active_operation(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.debug_session.take() {
-            self.debug_subscription = None;
-            self.active_operation = None;
-            self.operation_log
-                .push(SharedString::from("Stopping the debug session."));
-            let session_id = session.read(cx).session_id();
-            self.project.read(cx).dap_store().update(cx, |store, cx| {
-                store.shutdown_session(session_id, cx).detach();
-            });
-            cx.notify();
+    fn handle_debug_shutdown(
+        &mut self,
+        operation_id: u64,
+        was_building: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = self.active_operation.clone();
+        if !self.complete_launch_operation(operation_id) {
             return;
         }
-        if let Some(task_id) = self.active_terminal_task.take() {
-            if let Some(panel) = self
-                .workspace
-                .upgrade()
-                .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
-            {
-                panel.update(cx, |panel, cx| {
-                    panel.kill_task(&task_id, cx);
+        if was_building {
+            let label = label.unwrap_or_else(|| "Debug".into());
+            let message = format!(
+                "{label} could not start because its build or debugger initialization failed. See the debug console for details."
+            );
+            self.report_operation_error(&message, &message, cx);
+        }
+        cx.notify();
+    }
+
+    fn stop_launch_operation(&mut self, target: &OperationTarget, cx: &mut Context<Self>) -> bool {
+        if self
+            .active_launch
+            .as_ref()
+            .is_none_or(|operation| &operation.target != target)
+        {
+            return false;
+        }
+        let Some(operation) = self.active_launch.take() else {
+            return false;
+        };
+        self.active_operation = None;
+        log::debug!(
+            "Stopping Solution Explorer {:?} operation {} in phase {:?}",
+            operation.kind,
+            operation.id,
+            operation.phase
+        );
+        match operation.handle {
+            ActiveLaunchHandle::Pending => {}
+            ActiveLaunchHandle::Terminal(task_id) => {
+                if let Some(panel) = self
+                    .workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+                {
+                    panel.update(cx, |panel, cx| {
+                        panel.kill_task(&task_id, cx);
+                    });
+                } else {
+                    self.report_operation_error(
+                        "Stop failed: the terminal panel is unavailable.",
+                        "The active task could not be stopped because the terminal panel is unavailable.",
+                        cx,
+                    );
+                }
+            }
+            ActiveLaunchHandle::Debug { session, .. } => {
+                let session_id = session.read(cx).session_id();
+                self.project.read(cx).dap_store().update(cx, |store, cx| {
+                    store.shutdown_session(session_id, cx).detach();
                 });
             }
-            self.operation_log
-                .push(SharedString::from("Stopping the active task."));
-            self.active_operation = None;
-            cx.notify();
-            return;
         }
-        if let Some(store) = self
-            .store
-            .as_ref()
-            .filter(|store| store.read(cx).operation_in_flight())
-        {
-            store.update(cx, |store, cx| store.cancel_operation(cx));
-            self.active_operation = None;
-            cx.notify();
-            return;
-        }
-        self.status_message = Some("No solution operation is running.".into());
-        cx.notify();
+        true
     }
 
     fn trust_workspace(&mut self, cx: &mut Context<Self>) {
@@ -3069,7 +3378,7 @@ impl SolutionExplorer {
         let (chevron, icon) = row_indicators(&row, &metrics, cx);
         let is_container = matches!(
             row.kind,
-            NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project
+            NodeKind::Solution | NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project
         );
 
         let id = row.id.clone();
@@ -3261,8 +3570,27 @@ fn visible_rows(
         .chain(snapshot.projects.iter())
         .collect();
     roots.sort_by(|left, right| sibling_order(left, right));
-    for node in roots {
-        push(&mut rows, node, 0, expanded, filter);
+
+    let root_id = solution_root_id();
+    let root_is_expanded = expanded.contains(&root_id);
+    rows.push(Row {
+        id: root_id,
+        kind: NodeKind::Solution,
+        name: SharedString::from(snapshot.name.clone()),
+        depth: 0,
+        has_children: roots.iter().any(|node| filter.includes(node.kind)),
+        is_expanded: root_is_expanded,
+        has_error: false,
+        diagnostics: Vec::new(),
+        is_virtual: false,
+        is_linked: false,
+        physical_path: Some(snapshot.solution_path.clone()),
+    });
+
+    if root_is_expanded {
+        for node in roots {
+            push(&mut rows, node, 1, expanded, filter);
+        }
     }
     rows
 }
@@ -3335,11 +3663,11 @@ fn row_indicators(
 ) -> (Option<AnyElement>, Option<AnyElement>) {
     let is_container = matches!(
         row.kind,
-        NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project
+        NodeKind::Solution | NodeKind::SolutionFolder | NodeKind::Folder | NodeKind::Project
     );
 
     let folder_path = row.physical_path.as_deref().map(|path| {
-        if row.kind == NodeKind::Project {
+        if matches!(row.kind, NodeKind::Project | NodeKind::Solution) {
             path.parent().unwrap_or(Path::new(""))
         } else {
             path
@@ -3441,6 +3769,187 @@ fn selection_key(worktree_root: &std::path::Path) -> String {
     )
 }
 
+fn launch_context_actions(
+    snapshot: &SolutionSnapshot,
+    selection: &SolutionSelection,
+    target: OperationTarget,
+    active_target: Option<&OperationTarget>,
+) -> Vec<(SharedString, ContextAction)> {
+    let mut items = Vec::new();
+    for kind in [
+        OperationKind::Build,
+        OperationKind::Run,
+        OperationKind::Debug,
+    ] {
+        if resolve_operation_target(snapshot, selection, target.clone(), kind).is_ok() {
+            let label = match (kind, &target) {
+                (OperationKind::Build, OperationTarget::Solution) => "Build solution",
+                (OperationKind::Build, OperationTarget::Project(_)) => "Build",
+                (OperationKind::Run, _) => "Run",
+                (OperationKind::Debug, _) => "Debug",
+            };
+            items.push((
+                label.into(),
+                ContextAction::Launch {
+                    kind,
+                    target: target.clone(),
+                },
+            ));
+        }
+    }
+    if active_target == Some(&target) {
+        items.push(("Stop".into(), ContextAction::Stop(target)));
+    }
+    items
+}
+
+/// Menu of the synthetic solution root row: launch actions for the solution
+/// only, never mutations, because the backend model has no solution node.
+fn solution_root_context_menu(
+    snapshot: &SolutionSnapshot,
+    selection: &SolutionSelection,
+    active_target: Option<&OperationTarget>,
+) -> (SharedString, Vec<(SharedString, ContextAction)>) {
+    (
+        SharedString::from(snapshot.name.clone()),
+        launch_context_actions(
+            snapshot,
+            selection,
+            OperationTarget::Solution,
+            active_target,
+        ),
+    )
+}
+
+fn resolve_operation_target(
+    snapshot: &SolutionSnapshot,
+    selection: &SolutionSelection,
+    target: OperationTarget,
+    kind: OperationKind,
+) -> std::result::Result<ResolvedOperation, String> {
+    let selected_configuration = selection
+        .configuration
+        .clone()
+        .or_else(|| snapshot.configurations.first().cloned())
+        .unwrap_or_else(|| "Debug".to_string());
+    let selected_platform = selection
+        .platform
+        .clone()
+        .or_else(|| snapshot.platforms.first().cloned())
+        .unwrap_or_else(|| "Any CPU".to_string());
+
+    if target == OperationTarget::Solution && kind == OperationKind::Build {
+        return Ok(ResolvedOperation {
+            target,
+            generation: snapshot.generation,
+            name: snapshot.name.clone(),
+            path: snapshot.solution_path.clone(),
+            working_directory: snapshot.root_directory.clone(),
+            configuration: selected_configuration,
+            platform: selected_platform,
+            target_framework: None,
+            launch_target: None,
+        });
+    }
+
+    let project_id = match &target {
+        OperationTarget::Project(project_id) => project_id.clone(),
+        OperationTarget::Solution => selection.startup_project.clone().ok_or_else(|| {
+            "Select a startup project before running or debugging the solution.".to_string()
+        })?,
+    };
+    let project = snapshot
+        .project(&project_id)
+        .ok_or_else(|| "The selected project is no longer present in the solution.".to_string())?;
+    let project_path = project
+        .physical_path
+        .clone()
+        .ok_or_else(|| format!("{} has no physical project path.", project.name))?;
+    let candidates = snapshot
+        .launch_targets
+        .iter()
+        .filter(|target| target.project_id == project_id)
+        .collect::<Vec<_>>();
+    let launch_target = if let Some(framework) = selection.target_framework.as_deref() {
+        Some(
+            candidates
+                .iter()
+                .find(|target| target.target_framework.as_deref() == Some(framework))
+                .map(|target| (*target).clone())
+                .ok_or_else(|| {
+                    format!(
+                        "{project_name} has no launch target for {framework}.",
+                        project_name = project.name
+                    )
+                })?,
+        )
+    } else {
+        let frameworks = candidates
+            .iter()
+            .map(|target| target.target_framework.clone())
+            .collect::<HashSet<_>>();
+        if frameworks.len() > 1 {
+            return Err(format!(
+                "Select a target framework for {} before continuing.",
+                project.name
+            ));
+        }
+        candidates.first().map(|target| (*target).clone())
+    };
+
+    if kind != OperationKind::Build {
+        let Some(launch_target) = launch_target.as_ref() else {
+            return Err(format!(
+                "{} has no launch target; select a console or executable project.",
+                project.name
+            ));
+        };
+        if !launch_target.is_runnable {
+            return Err(format!("{} has no entry point.", project.name));
+        }
+    }
+
+    let configuration = launch_target
+        .as_ref()
+        .and_then(|target| target.configuration.clone())
+        .unwrap_or(selected_configuration);
+    let platform = launch_target
+        .as_ref()
+        .and_then(|target| target.platform.clone())
+        .unwrap_or(selected_platform);
+    let target_framework = launch_target
+        .as_ref()
+        .and_then(|target| target.target_framework.clone())
+        .or_else(|| selection.target_framework.clone());
+
+    Ok(ResolvedOperation {
+        target,
+        generation: snapshot.generation,
+        name: project.name.clone(),
+        path: project_path,
+        working_directory: snapshot.root_directory.clone(),
+        configuration,
+        platform,
+        target_framework,
+        launch_target,
+    })
+}
+
+/// Terminal tasks are spawned through a shell that concatenates the arguments
+/// without quoting them, so an argument such as `-p:Platform=Any CPU` would
+/// reach `dotnet` as two arguments. The debug scenario's build template is
+/// spawned through a quoting shell builder instead, so it keeps raw arguments.
+fn task_shell_arguments(args: Vec<String>, shell_kind: ShellKind) -> Result<Vec<String>> {
+    args.into_iter()
+        .map(|argument| {
+            shell_kind
+                .try_quote(&argument)
+                .map(|quoted| quoted.into_owned())
+                .ok_or_else(|| anyhow::anyhow!("`{argument}` cannot be passed to the task shell"))
+        })
+        .collect()
+}
+
 fn build_arguments(
     project_path: &Path,
     configuration: &str,
@@ -3489,10 +3998,39 @@ fn run_arguments(
     args
 }
 
+fn debug_scenario(operation: &ResolvedOperation) -> std::result::Result<DebugScenario, String> {
+    let target = operation
+        .launch_target
+        .as_ref()
+        .ok_or_else(|| "The debug launch target is unavailable.".to_string())?;
+    let build_args = build_arguments(
+        &operation.path,
+        &operation.configuration,
+        &operation.platform,
+        operation.target_framework.as_deref(),
+    );
+    let build_template = TaskTemplate {
+        label: format!("Build {}", operation.name),
+        command: "dotnet".to_string(),
+        args: build_args,
+        cwd: Some(operation.working_directory.to_string_lossy().into_owned()),
+        ..TaskTemplate::default()
+    };
+    Ok(DebugScenario {
+        adapter: "netcoredbg".into(),
+        label: format!("Debug {}", operation.name).into(),
+        build: Some(BuildTaskDefinition::Template {
+            task_template: build_template,
+            locator_name: Some("dotnet".into()),
+        }),
+        config: launch_request_config(target, &operation.working_directory),
+        tcp_connection: None,
+    })
+}
+
 fn launch_request_config(target: &solution::LaunchTarget, area: &Path) -> serde_json::Value {
     serde_json::json!({
         "request": "launch",
-        "program": target.output_path,
         "args": target.arguments,
         "cwd": target.working_directory.clone().unwrap_or_else(|| area.to_path_buf()),
         "stopAtEntry": false,
@@ -3523,10 +4061,10 @@ fn prune_panel_state(
     expanded: &mut HashSet<NodeId>,
     selected: &mut Option<NodeId>,
 ) -> bool {
-    expanded.retain(|id| snapshot.node(id).is_some());
+    expanded.retain(|id| is_solution_root(id) || snapshot.node(id).is_some());
 
     if let Some(id) = selected.as_ref() {
-        if snapshot.node(id).is_none() {
+        if !is_solution_root(id) && snapshot.node(id).is_none() {
             *selected = None;
             return true;
         }
@@ -3631,13 +4169,18 @@ impl Render for SolutionExplorer {
                     .gap_2()
                     .child(Icon::new(IconName::FileCode).size(IconSize::Small))
                     .child(
-                        Label::new(
-                            self.candidates
-                                .first()
-                                .map(|candidate| SharedString::from(candidate.name.clone()))
-                                .unwrap_or_else(|| "Solution Explorer".into()),
-                        )
-                        .weight(FontWeight::SEMIBOLD),
+                        div()
+                            .id("solution-explorer-header-name")
+                            .debug_selector(|| "solution-explorer-header-name".to_string())
+                            .child(
+                                Label::new(
+                                    self.candidates
+                                        .first()
+                                        .map(|candidate| SharedString::from(candidate.name.clone()))
+                                        .unwrap_or_else(|| "Solution Explorer".into()),
+                                )
+                                .weight(FontWeight::SEMIBOLD),
+                            ),
                     )
                     .when(self.stale_selection, |this| {
                         this.child(
@@ -3684,18 +4227,6 @@ impl Render for SolutionExplorer {
                                 this.open_new_folder_form(window, cx)
                             }),
                         ))
-                        .child(Button::new("solution-build", "Build").on_click(
-                            cx.listener(|this, _, window, cx| this.build_startup(window, cx)),
-                        ))
-                        .child(Button::new("solution-run", "Run").on_click(
-                            cx.listener(|this, _, window, cx| this.run_startup(window, cx)),
-                        ))
-                        .child(Button::new("solution-debug", "Debug").on_click(
-                            cx.listener(|this, _, window, cx| this.debug_startup(window, cx)),
-                        ))
-                        .child(Button::new("solution-stop", "Stop").on_click(cx.listener(
-                            |this, _, window, cx| this.stop_active_operation(window, cx),
-                        )))
                         .when(
                             self.store
                                 .as_ref()
@@ -3727,13 +4258,7 @@ impl Render for SolutionExplorer {
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
-                        })
-                        .child(Button::new("solution-log", "Log").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.show_log = !this.show_log;
-                                cx.notify();
-                            },
-                        ))),
+                        }),
                 )
             });
 
@@ -3760,26 +4285,6 @@ impl Render for SolutionExplorer {
             self.render_confirmation(cx).into_any_element()
         } else if self.form.is_some() {
             self.render_form(cx).into_any_element()
-        } else if self.show_log {
-            let mut log = v_flex()
-                .size_full()
-                .p_2()
-                .gap_1()
-                .child(Label::new("Solution Explorer log").color(Color::Muted));
-            if self.operation_log.is_empty() {
-                log = log.child(
-                    Label::new("No operations have failed yet.")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                );
-            }
-            for (index, message) in self.operation_log.iter().enumerate().rev().take(50) {
-                log = log.child(
-                    Label::new(SharedString::from(format!("{index}: {message}")))
-                        .size(LabelSize::Small),
-                );
-            }
-            log.into_any_element()
         } else if let Some(message) = state_message {
             let mut container = v_flex()
                 .size_full()
@@ -3861,6 +4366,7 @@ impl Render for SolutionExplorer {
 mod tests {
     use serde_json::json;
     use solution::{PROTOCOL_VERSION, SolutionSnapshot};
+    use task::{Shell, ShellBuilder};
 
     use super::*;
 
@@ -3946,6 +4452,70 @@ mod tests {
         .unwrap()
     }
 
+    fn operation_snapshot() -> SolutionSnapshot {
+        SolutionSnapshot::parse(
+            &serde_json::to_vec(&json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "generation": 7,
+                "solutionPath": "/repo/App.sln",
+                "name": "AppSolution",
+                "format": "sln",
+                "rootDirectory": "/repo",
+                "fingerprint": "abc",
+                "configurations": ["Debug", "Release"],
+                "platforms": ["Any CPU", "x64"],
+                "projects": [
+                    {
+                        "id": "proj:app",
+                        "kind": "project",
+                        "name": "App",
+                        "physicalPath": "/repo/App/App.csproj",
+                        "children": []
+                    },
+                    {
+                        "id": "proj:lib",
+                        "kind": "project",
+                        "name": "Lib",
+                        "physicalPath": "/repo/Lib/Lib.csproj",
+                        "children": []
+                    }
+                ],
+                "launchTargets": [
+                    {
+                        "projectId": "proj:app",
+                        "projectPath": "/repo/App/App.csproj",
+                        "targetFramework": "net8.0",
+                        "configuration": "Release",
+                        "platform": "x64",
+                        "command": "dotnet",
+                        "arguments": ["--net8"],
+                        "isRunnable": true
+                    },
+                    {
+                        "projectId": "proj:app",
+                        "projectPath": "/repo/App/App.csproj",
+                        "targetFramework": "net10.0",
+                        "configuration": "Debug",
+                        "platform": "Any CPU",
+                        "command": "dotnet",
+                        "arguments": ["--net10"],
+                        "isRunnable": true
+                    },
+                    {
+                        "projectId": "proj:lib",
+                        "projectPath": "/repo/Lib/Lib.csproj",
+                        "targetFramework": "net10.0",
+                        "command": "dotnet",
+                        "arguments": [],
+                        "isRunnable": false
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
     const ALL_ROWS: RowFilter = RowFilter {
         show_project_references: true,
         show_package_references: true,
@@ -3956,25 +4526,142 @@ mod tests {
         let snapshot = large_snapshot(1000, 5);
 
         let rows = visible_rows(&snapshot, &HashSet::new(), ALL_ROWS);
-        assert_eq!(rows.len(), 1000);
-
-        let expanded = HashSet::from([NodeId::new("proj:7")]);
-        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
-        assert_eq!(rows.len(), 1005);
         assert_eq!(
-            rows.iter().filter(|row| row.depth == 1).count(),
+            rows.len(),
+            1,
+            "a collapsed solution root hides its projects"
+        );
+
+        let expanded = initial_expanded();
+        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
+        assert_eq!(rows.len(), 1001);
+
+        let expanded = HashSet::from([solution_root_id(), NodeId::new("proj:7")]);
+        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
+        assert_eq!(rows.len(), 1006);
+        assert_eq!(
+            rows.iter().filter(|row| row.depth == 2).count(),
             5,
             "only the expanded project contributes child rows"
         );
     }
 
     #[test]
+    fn solution_root_row_is_first_and_shifts_children() {
+        let snapshot = large_snapshot(2, 1);
+        let rows = visible_rows(&snapshot, &initial_expanded(), ALL_ROWS);
+
+        let root = rows.first().expect("the solution root row");
+        assert!(is_solution_root(&root.id));
+        assert_eq!(root.kind, NodeKind::Solution);
+        assert_eq!(root.name.as_ref(), snapshot.name);
+        assert_eq!(root.depth, 0);
+        assert!(root.has_children);
+        assert!(root.is_expanded);
+        assert_eq!(
+            root.physical_path.as_deref(),
+            Some(snapshot.solution_path.as_path())
+        );
+        assert!(
+            rows.iter()
+                .skip(1)
+                .all(|row| row.depth >= 1 && !is_solution_root(&row.id)),
+            "every other row sits below the solution root"
+        );
+    }
+
+    #[test]
+    fn collapsing_the_solution_root_hides_children() {
+        let snapshot = large_snapshot(2, 1);
+
+        let rows = visible_rows(&snapshot, &HashSet::new(), ALL_ROWS);
+        assert_eq!(rows.len(), 1);
+        assert!(is_solution_root(&rows[0].id));
+        assert!(!rows[0].is_expanded);
+        assert!(rows[0].has_children);
+    }
+
+    #[test]
+    fn a_solution_without_nodes_has_no_children() {
+        let snapshot = SolutionSnapshot::parse(
+            &serde_json::to_vec(&json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "generation": 1,
+                "solutionPath": "/repo/Empty.sln",
+                "name": "Empty",
+                "format": "sln",
+                "rootDirectory": "/repo",
+                "fingerprint": "abc",
+                "projects": [],
+                "solutionFolders": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rows = visible_rows(&snapshot, &initial_expanded(), ALL_ROWS);
+        assert_eq!(rows.len(), 1);
+        assert!(is_solution_root(&rows[0].id));
+        assert!(!rows[0].has_children);
+        assert!(matches!(activation_effect(&rows[0]), Activation::None));
+    }
+
+    #[test]
+    fn the_reserved_root_id_does_not_collide_with_model_nodes() {
+        for snapshot in [large_snapshot(3, 2), operation_snapshot()] {
+            assert!(
+                snapshot.node(&solution_root_id()).is_none(),
+                "the backend must never emit the reserved solution root id"
+            );
+        }
+    }
+
+    #[test]
+    fn the_solution_root_starts_expanded_and_survives_pruning() {
+        assert!(initial_expanded().contains(&solution_root_id()));
+
+        let snapshot = large_snapshot(2, 1);
+        let mut expanded = initial_expanded();
+        let mut selected = Some(solution_root_id());
+        assert!(!prune_panel_state(&snapshot, &mut expanded, &mut selected));
+        assert!(expanded.contains(&solution_root_id()));
+        assert_eq!(selected, Some(solution_root_id()));
+
+        // Collapsing the root keeps it collapsed across rebuilds.
+        let mut collapsed = HashSet::new();
+        let mut selected = Some(solution_root_id());
+        assert!(!prune_panel_state(&snapshot, &mut collapsed, &mut selected));
+        assert!(collapsed.is_empty());
+        assert_eq!(selected, Some(solution_root_id()));
+    }
+
+    #[test]
+    fn revealing_a_node_expands_the_solution_root_and_its_ancestors() {
+        let snapshot = large_snapshot(2, 1);
+        let id = NodeId::new("doc:0:File0.cs");
+
+        let mut expanded = HashSet::new();
+        expand_path_to(&snapshot, &id, &mut expanded);
+        assert!(expanded.contains(&solution_root_id()));
+        assert!(expanded.contains(&NodeId::new("proj:0")));
+
+        let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
+        assert!(
+            rows.iter().any(|row| row.id == id),
+            "the revealed node must be visible"
+        );
+    }
+
+    #[test]
     fn virtual_linked_and_failed_nodes_keep_their_state() {
         let snapshot = large_snapshot(2, 2);
-        let expanded = HashSet::from([NodeId::new("proj:0")]);
+        let expanded = HashSet::from([solution_root_id(), NodeId::new("proj:0")]);
         let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
 
-        let project = rows.first().unwrap();
+        let project = rows
+            .iter()
+            .find(|row| row.id == NodeId::new("proj:0"))
+            .unwrap();
         assert!(project.has_error);
 
         let virtual_row = rows
@@ -4048,12 +4735,17 @@ mod tests {
         )
         .unwrap();
 
-        let expanded = HashSet::from([NodeId::new("proj:app"), NodeId::new("folder:app:src")]);
+        let expanded = HashSet::from([
+            solution_root_id(),
+            NodeId::new("proj:app"),
+            NodeId::new("folder:app:src"),
+        ]);
         let rows = visible_rows(&snapshot, &expanded, ALL_ROWS);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(
             names,
             vec![
+                "App",
                 "App",
                 "src",
                 "A.cs",
@@ -4072,13 +4764,202 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(
             names,
-            vec!["App", "src", "A.cs", "Alpha.cs", "Zeta.cs"],
+            vec!["App", "App", "src", "A.cs", "Alpha.cs", "Zeta.cs"],
             "references and packages are hidden by default"
         );
     }
 
     #[test]
-    fn build_and_run_arguments_are_passed_without_a_shell() {
+    fn context_actions_match_the_target_and_active_operation() {
+        let snapshot = operation_snapshot();
+        let selection = SolutionSelection {
+            startup_project: Some(NodeId::new("proj:app")),
+            target_framework: Some("net8.0".into()),
+            ..SolutionSelection::default()
+        };
+        let project_target = OperationTarget::Project(NodeId::new("proj:app"));
+        let actions = launch_context_actions(
+            &snapshot,
+            &selection,
+            project_target.clone(),
+            Some(&project_target),
+        );
+        let labels = actions
+            .iter()
+            .map(|(label, _)| label.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["Build", "Run", "Debug", "Stop"]);
+        assert!(matches!(
+            &actions[1].1,
+            ContextAction::Launch {
+                kind: OperationKind::Run,
+                target,
+            } if target == &project_target
+        ));
+
+        let library_actions = launch_context_actions(
+            &snapshot,
+            &SolutionSelection::default(),
+            OperationTarget::Project(NodeId::new("proj:lib")),
+            Some(&project_target),
+        );
+        let library_labels = library_actions
+            .iter()
+            .map(|(label, _)| label.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(library_labels, vec!["Build"]);
+
+        let solution_actions =
+            launch_context_actions(&snapshot, &selection, OperationTarget::Solution, None);
+        let solution_labels = solution_actions
+            .iter()
+            .map(|(label, _)| label.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(solution_labels, vec!["Build solution", "Run", "Debug"]);
+    }
+
+    #[test]
+    fn solution_root_menu_offers_launch_actions_without_mutations() {
+        let snapshot = operation_snapshot();
+        let selection = SolutionSelection {
+            startup_project: Some(NodeId::new("proj:app")),
+            target_framework: Some("net8.0".into()),
+            ..SolutionSelection::default()
+        };
+
+        let (title, items) = solution_root_context_menu(&snapshot, &selection, None);
+        assert_eq!(title.as_ref(), snapshot.name);
+        let labels = items
+            .iter()
+            .map(|(label, _)| label.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["Build solution", "Run", "Debug"]);
+        assert!(
+            items
+                .iter()
+                .all(|(_, action)| !matches!(action, ContextAction::Form(_))),
+            "the solution root menu must not offer mutations"
+        );
+
+        let without_startup = SolutionSelection::default();
+        let (_, items) = solution_root_context_menu(&snapshot, &without_startup, None);
+        let labels = items
+            .iter()
+            .map(|(label, _)| label.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["Build solution"]);
+
+        let (_, items) =
+            solution_root_context_menu(&snapshot, &selection, Some(&OperationTarget::Solution));
+        assert!(items.iter().any(|(label, action)| label.as_ref() == "Stop"
+            && matches!(action, ContextAction::Stop(OperationTarget::Solution))));
+
+        let (_, items) = solution_root_context_menu(
+            &snapshot,
+            &selection,
+            Some(&OperationTarget::Project(NodeId::new("proj:app"))),
+        );
+        assert!(
+            !items.iter().any(|(label, _)| label.as_ref() == "Stop"),
+            "Stop belongs to the project that owns the active operation"
+        );
+    }
+
+    #[test]
+    fn solution_build_uses_the_solution_without_a_startup_project() {
+        let operation = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection {
+                target_framework: Some("net10.0".into()),
+                ..SolutionSelection::default()
+            },
+            OperationTarget::Solution,
+            OperationKind::Build,
+        )
+        .unwrap();
+
+        assert_eq!(operation.target, OperationTarget::Solution);
+        assert_eq!(operation.path, PathBuf::from("/repo/App.sln"));
+        assert_eq!(operation.generation, 7);
+        assert_eq!(operation.target_framework, None);
+    }
+
+    #[test]
+    fn project_build_uses_the_explicit_project_and_effective_mapping() {
+        let operation = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection {
+                startup_project: Some(NodeId::new("proj:lib")),
+                target_framework: Some("net8.0".into()),
+                ..SolutionSelection::default()
+            },
+            OperationTarget::Project(NodeId::new("proj:app")),
+            OperationKind::Build,
+        )
+        .unwrap();
+
+        assert_eq!(operation.path, PathBuf::from("/repo/App/App.csproj"));
+        assert_eq!(operation.configuration, "Release");
+        assert_eq!(operation.platform, "x64");
+        assert_eq!(operation.target_framework.as_deref(), Some("net8.0"));
+    }
+
+    #[test]
+    fn solution_run_requires_an_explicit_startup_project() {
+        let error = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection::default(),
+            OperationTarget::Solution,
+            OperationKind::Run,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("startup project"));
+    }
+
+    #[test]
+    fn run_rejects_a_project_without_an_entry_point() {
+        let error = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection::default(),
+            OperationTarget::Project(NodeId::new("proj:lib")),
+            OperationKind::Run,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("no entry point"));
+    }
+
+    #[test]
+    fn multi_targeted_projects_require_an_unambiguous_framework() {
+        let error = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection::default(),
+            OperationTarget::Project(NodeId::new("proj:app")),
+            OperationKind::Build,
+        )
+        .unwrap_err();
+        assert!(error.contains("Select a target framework"));
+
+        let operation = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection {
+                target_framework: Some("net10.0".into()),
+                ..SolutionSelection::default()
+            },
+            OperationTarget::Project(NodeId::new("proj:app")),
+            OperationKind::Run,
+        )
+        .unwrap();
+        assert_eq!(operation.target_framework.as_deref(), Some("net10.0"));
+        assert_eq!(
+            operation.launch_target.unwrap().arguments,
+            vec!["--net10".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_and_run_arguments_describe_the_effective_target() {
         let project = std::path::Path::new("/repo/My App/My;App.csproj");
         let build = build_arguments(project, "Debug", "Any CPU", Some("net10.0"));
         assert_eq!(
@@ -4119,26 +5000,90 @@ mod tests {
     }
 
     #[test]
-    fn debug_request_uses_the_built_target_and_working_directory() {
-        let target = solution::LaunchTarget {
-            project_id: NodeId::new("proj:app"),
-            project_path: PathBuf::from("/repo/App/App.csproj"),
-            target_framework: Some("net10.0".into()),
-            configuration: Some("Debug".into()),
-            platform: Some("Any CPU".into()),
-            fingerprint: None,
-            command: "dotnet".into(),
-            arguments: vec!["--fixture".into()],
-            working_directory: None,
-            output_path: Some(PathBuf::from("/repo/App/bin/Debug/net10.0/App.dll")),
-            run_command: None,
-            is_runnable: true,
+    fn task_arguments_survive_the_unquoted_task_shell() {
+        let project = std::path::Path::new("/repo/My App/My;App.csproj");
+        for args in [
+            build_arguments(project, "Debug", "Any CPU", Some("net10.0")),
+            run_arguments(
+                project,
+                "Release",
+                "x64",
+                None,
+                &["--flag with space".to_string()],
+            ),
+        ] {
+            let quoted = task_shell_arguments(args.clone(), ShellKind::Posix).unwrap();
+            let (_, shell_args) = ShellBuilder::new(&Shell::Program("sh".to_string()), false)
+                .build_no_quote(Some("dotnet".to_string()), &quoted);
+            let command = shell_args
+                .last()
+                .expect("the shell must receive a command line");
+            let mut tokens = shlex::split(command).expect("the command line must be splittable");
+            assert_eq!(tokens.remove(0), "dotnet");
+            assert_eq!(tokens, args);
+        }
+    }
+
+    #[test]
+    fn debug_scenario_uses_dotnet_locator_and_effective_target() {
+        let operation = resolve_operation_target(
+            &operation_snapshot(),
+            &SolutionSelection {
+                target_framework: Some("net8.0".into()),
+                ..SolutionSelection::default()
+            },
+            OperationTarget::Project(NodeId::new("proj:app")),
+            OperationKind::Debug,
+        )
+        .unwrap();
+        let scenario = debug_scenario(&operation).unwrap();
+        let DebugScenario { build, config, .. } = scenario;
+
+        let Some(BuildTaskDefinition::Template {
+            task_template,
+            locator_name,
+        }) = build
+        else {
+            panic!("debug scenario must have a build template");
         };
-        let config = launch_request_config(&target, std::path::Path::new("/repo"));
+        assert_eq!(locator_name.as_deref(), Some("dotnet"));
+        assert_eq!(
+            task_template.args,
+            vec![
+                "build",
+                "/repo/App/App.csproj",
+                "-c",
+                "Release",
+                "-p:Platform=x64",
+                "--nologo",
+                "-f",
+                "net8.0"
+            ]
+        );
+        assert!(config.get("program").is_none());
         assert_eq!(config["request"], "launch");
-        assert_eq!(config["program"], "/repo/App/bin/Debug/net10.0/App.dll");
         assert_eq!(config["cwd"], "/repo");
-        assert_eq!(config["args"], serde_json::json!(["--fixture"]));
+        assert_eq!(config["args"], serde_json::json!(["--net8"]));
+    }
+
+    #[test]
+    fn operation_error_has_a_summary_and_open_log_action() {
+        let error = SolutionOperationError {
+            message: "Build App failed".into(),
+        };
+        assert_eq!(error.primary_message(), "Build App failed");
+        assert_eq!(error.severity(), ErrorSeverity::Error);
+
+        let action = error.primary_action();
+        assert_eq!(action.label, "Open Log");
+        match action.handler {
+            workspace::workspace_error::ErrorActionHandler::Action(action) => {
+                assert_eq!(action.name(), "zed::OpenLog");
+            }
+            workspace::workspace_error::ErrorActionHandler::Dismiss => {
+                panic!("Open Log must dispatch an action");
+            }
+        }
     }
 
     #[test]
@@ -4216,6 +5161,13 @@ mod tests {
         assert_eq!(selected, None);
         assert_eq!(expanded, HashSet::from([NodeId::new("proj:b")]));
 
+        // The synthetic solution root is not a model node and must survive.
+        let mut expanded = HashSet::from([solution_root_id(), NodeId::new("proj:a")]);
+        let mut selected = Some(solution_root_id());
+        assert!(!prune_panel_state(&after, &mut expanded, &mut selected));
+        assert_eq!(expanded, HashSet::from([solution_root_id()]));
+        assert_eq!(selected, Some(solution_root_id()));
+
         let mut expanded = HashSet::new();
         let mut selected = Some(NodeId::new("proj:b"));
         assert!(!prune_panel_state(&after, &mut expanded, &mut selected));
@@ -4235,7 +5187,7 @@ mod tests {
 
 #[cfg(test)]
 mod gpui_tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::SettingsStore;
@@ -4250,6 +5202,87 @@ mod gpui_tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             super::init(cx);
         });
+    }
+
+    struct RecordingTerminalProvider {
+        spawned: Arc<std::sync::Mutex<Vec<task::SpawnInTerminal>>>,
+        results: Arc<
+            std::sync::Mutex<
+                std::collections::VecDeque<Option<anyhow::Result<std::process::ExitStatus>>>,
+            >,
+        >,
+    }
+
+    impl RecordingTerminalProvider {
+        fn new(
+            results: impl IntoIterator<Item = Option<anyhow::Result<std::process::ExitStatus>>>,
+        ) -> Self {
+            Self {
+                spawned: Arc::new(std::sync::Mutex::new(Vec::new())),
+                results: Arc::new(std::sync::Mutex::new(results.into_iter().collect())),
+            }
+        }
+    }
+
+    impl workspace::TerminalProvider for RecordingTerminalProvider {
+        fn spawn(
+            &self,
+            task: task::SpawnInTerminal,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> gpui::Task<Option<anyhow::Result<std::process::ExitStatus>>> {
+            self.spawned.lock().unwrap().push(task);
+            let result = self
+                .results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Some(Ok(exit_status(0))));
+            gpui::Task::ready(result)
+        }
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(code as u32)
+    }
+
+    fn resolved_operation(target: OperationTarget) -> ResolvedOperation {
+        let (name, path) = match &target {
+            OperationTarget::Solution => ("AppSolution", "/repo/App.sln"),
+            OperationTarget::Project(_) => ("App", "/repo/App/App.csproj"),
+        };
+        ResolvedOperation {
+            target,
+            generation: 1,
+            name: name.into(),
+            path: PathBuf::from(path),
+            working_directory: PathBuf::from("/repo"),
+            configuration: "Debug".into(),
+            platform: "Any CPU".into(),
+            target_framework: None,
+            launch_target: Some(solution::LaunchTarget {
+                project_id: NodeId::new("proj:app"),
+                project_path: PathBuf::from("/repo/App/App.csproj"),
+                target_framework: None,
+                configuration: Some("Debug".into()),
+                platform: Some("Any CPU".into()),
+                fingerprint: None,
+                command: "dotnet".into(),
+                arguments: vec!["--fixture".into()],
+                working_directory: None,
+                output_path: None,
+                run_command: None,
+                is_runnable: true,
+            }),
+        }
     }
 
     #[gpui::test]
@@ -4329,7 +5362,531 @@ mod gpui_tests {
             assert!(panel.confirmation.is_some());
             panel.cancel_confirmation(cx);
             assert!(panel.confirmation.is_none());
-            assert!(panel.operation_log.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn solution_root_row_is_a_container_and_toggles_on_activation(cx: &mut TestAppContext) {
+        init(cx);
+
+        let solution_row = Row {
+            id: solution_root_id(),
+            kind: NodeKind::Solution,
+            name: "App".into(),
+            depth: 0,
+            has_children: true,
+            is_expanded: true,
+            has_error: false,
+            diagnostics: Vec::new(),
+            is_virtual: false,
+            is_linked: false,
+            physical_path: Some(PathBuf::from("/repo/App.sln")),
+        };
+
+        cx.update(|cx| {
+            let metrics = TreeMetrics::new(cx);
+            let (chevron, icon) = row_indicators(&solution_row, &metrics, cx);
+            assert!(icon.is_some(), "the solution root shows a container icon");
+            assert_eq!(
+                chevron.is_some(),
+                metrics.folder_indicator.shows_chevron(),
+                "the solution root follows the folder indicator setting"
+            );
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.expanded = initial_expanded();
+            panel.rows = vec![solution_row.clone()];
+            panel.activate_node(solution_root_id(), window, cx);
+
+            assert!(
+                !panel.expanded.contains(&solution_root_id()),
+                "activating the root collapses it"
+            );
+            assert_eq!(panel.selected, Some(solution_root_id()));
+        });
+    }
+
+    #[gpui::test]
+    async fn header_name_right_click_does_not_open_a_solution_menu(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        cx.draw(point(px(0.), px(0.)), size(px(400.), px(600.)), |_, _| {
+            panel.clone().into_any_element()
+        });
+        let bounds = cx
+            .debug_bounds("solution-explorer-header-name")
+            .expect("the header name is rendered");
+        cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, _| {
+            assert!(
+                panel.context_menu.is_none(),
+                "the panel header must not open a solution menu"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn build_and_run_use_scheduled_tasks(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let provider = RecordingTerminalProvider::new([
+            Some(Ok(exit_status(0))),
+            Some(Ok(exit_status(0))),
+            Some(Ok(exit_status(0))),
+            Some(Ok(exit_status(0))),
+        ]);
+        let spawned = provider.spawned.clone();
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_terminal_provider(provider);
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.start_build(resolved_operation(OperationTarget::Solution), window, cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.start_build(
+                resolved_operation(OperationTarget::Project(NodeId::new("proj:app"))),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.start_run(
+                resolved_operation(OperationTarget::Project(NodeId::new("proj:app"))),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let tasks = spawned.lock().unwrap();
+        assert_eq!(tasks.len(), 4);
+        assert_eq!(tasks[0].args[0], "build");
+        assert_eq!(tasks[0].args[1], "/repo/App.sln");
+        assert_eq!(tasks[1].args[0], "build");
+        assert_eq!(tasks[1].args[1], "/repo/App/App.csproj");
+        assert_eq!(tasks[2].args[0], "build");
+        assert_eq!(tasks[3].args[0], "run");
+        assert!(tasks[3].args.contains(&"--no-build".to_string()));
+        assert!(tasks[3].args.contains(&"--fixture".to_string()));
+        drop(tasks);
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.active_launch.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn failed_or_cancelled_build_does_not_start_run(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let provider = RecordingTerminalProvider::new([Some(Ok(exit_status(1))), None]);
+        let spawned = provider.spawned.clone();
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_terminal_provider(provider);
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        for _ in 0..2 {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.start_run(
+                    resolved_operation(OperationTarget::Project(NodeId::new("proj:app"))),
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let target = OperationTarget::Project(NodeId::new("proj:app"));
+            panel.start_run(resolved_operation(target.clone()), window, cx);
+            assert!(panel.stop_launch_operation(&target, cx));
+        });
+        cx.run_until_parked();
+
+        let tasks = spawned.lock().unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|task| task.args[0] == "build"));
+        drop(tasks);
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.active_launch.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn launch_operations_reject_races_and_stale_completion(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update(&mut cx, |panel, cx| {
+            let first = panel
+                .begin_launch_operation(
+                    OperationTarget::Solution,
+                    OperationKind::Build,
+                    "Build App".into(),
+                )
+                .unwrap();
+            assert!(
+                panel
+                    .begin_launch_operation(
+                        OperationTarget::Project(NodeId::new("proj:app")),
+                        OperationKind::Run,
+                        "Run App".into(),
+                    )
+                    .is_err()
+            );
+            assert!(panel.set_launch_task(
+                first,
+                TaskId("build-task".into()),
+                OperationKind::Build
+            ));
+            let active = panel.active_launch.as_ref().unwrap();
+            assert_eq!(active.phase, OperationKind::Build);
+            assert!(matches!(
+                &active.handle,
+                ActiveLaunchHandle::Terminal(task_id) if task_id.0 == "build-task"
+            ));
+            assert!(panel.complete_launch_operation(first));
+            assert!(!panel.stop_launch_operation(&OperationTarget::Solution, cx));
+
+            let second = panel
+                .begin_launch_operation(
+                    OperationTarget::Solution,
+                    OperationKind::Run,
+                    "Run App".into(),
+                )
+                .unwrap();
+            assert!(!panel.complete_launch_operation(first));
+            assert!(panel.launch_operation_is_active(second));
+            assert!(
+                !panel
+                    .stop_launch_operation(&OperationTarget::Project(NodeId::new("proj:app")), cx)
+            );
+            assert!(panel.launch_operation_is_active(second));
+            assert!(panel.stop_launch_operation(&OperationTarget::Solution, cx));
+            assert!(!panel.launch_operation_is_active(second));
+        });
+    }
+
+    #[gpui::test]
+    async fn debug_start_failure_and_build_shutdown_allow_retry(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.start_debug(
+                resolved_operation(OperationTarget::Project(NodeId::new("proj:app"))),
+                window,
+                cx,
+            );
+            assert!(panel.active_launch.is_none());
+        });
+
+        panel.update(&mut cx, |panel, cx| {
+            let operation_id = panel
+                .begin_launch_operation(
+                    OperationTarget::Solution,
+                    OperationKind::Debug,
+                    "Debug App".into(),
+                )
+                .unwrap();
+            panel.handle_debug_shutdown(operation_id, true, cx);
+            assert!(panel.active_launch.is_none());
+            assert!(workspace.read(cx).has_notification(
+                &workspace::notifications::NotificationId::unique::<SolutionOperationError>(),
+            ));
+
+            let retry = panel.begin_launch_operation(
+                OperationTarget::Solution,
+                OperationKind::Debug,
+                "Debug App retry".into(),
+            );
+            assert!(retry.is_ok());
+            panel.handle_debug_shutdown(retry.unwrap(), false, cx);
+            assert!(panel.active_launch.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn stop_debug_session_does_not_stop_unrelated_session(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let (panel, stopped_session_id, unrelated_session_id) =
+            workspace.update_in(&mut cx, |workspace, window, cx| {
+                let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+                workspace.add_panel(panel.clone(), window, cx);
+                let dap_store = workspace.project().read(cx).dap_store();
+                let (stopped, unrelated) = dap_store.update(cx, |store, cx| {
+                    let stopped = store.new_session(
+                        None,
+                        "netcoredbg".into(),
+                        SharedTaskContext::default(),
+                        None,
+                        Default::default(),
+                        cx,
+                    );
+                    let unrelated = store.new_session(
+                        None,
+                        "netcoredbg".into(),
+                        SharedTaskContext::default(),
+                        None,
+                        Default::default(),
+                        cx,
+                    );
+                    (stopped, unrelated)
+                });
+                let stopped_session_id = stopped.read(cx).session_id();
+                let unrelated_session_id = unrelated.read(cx).session_id();
+                panel.update(cx, |panel, cx| {
+                    let operation_id = panel
+                        .begin_launch_operation(
+                            OperationTarget::Solution,
+                            OperationKind::Debug,
+                            "Debug App".into(),
+                        )
+                        .unwrap();
+                    let subscription = cx.subscribe(&stopped, |_, _, _: &SessionStateEvent, _| {});
+                    panel.set_launch_debug_session(operation_id, stopped, subscription);
+                    assert!(panel.stop_launch_operation(&OperationTarget::Solution, cx));
+                });
+                (panel, stopped_session_id, unrelated_session_id)
+            });
+        cx.run_until_parked();
+
+        workspace.read_with(&cx, |workspace, cx| {
+            let dap_store = workspace.project().read(cx).dap_store();
+            let dap_store = dap_store.read(cx);
+            assert!(dap_store.session_by_id(stopped_session_id).is_none());
+            assert!(dap_store.session_by_id(unrelated_session_id).is_some());
+        });
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.active_launch.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn launch_requires_a_trusted_worktree(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let (panel, trusted) = workspace.update_in(&mut cx, |workspace, window, cx| {
+            project::trusted_worktrees::init(collections::HashMap::default(), cx);
+            let worktree_store = workspace.project().read(cx).worktree_store();
+            project::trusted_worktrees::track_worktree_trust(worktree_store, None, None, None, cx);
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            let trusted = TrustedWorktrees::try_get_global(cx).unwrap();
+            (panel, trusted)
+        });
+
+        panel.update(&mut cx, |panel, cx| {
+            assert!(panel.ensure_launch_allowed(cx).is_err());
+        });
+
+        workspace.update_in(&mut cx, |workspace, _, cx| {
+            let worktree_id = panel.read(cx).worktree_id.unwrap();
+            let worktree_store = workspace.project().read(cx).worktree_store();
+            trusted.update(cx, |trusted, cx| {
+                trusted.trust(
+                    &worktree_store,
+                    [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                    cx,
+                );
+            });
+        });
+
+        panel.update(&mut cx, |panel, cx| {
+            assert!(panel.ensure_launch_allowed(cx).is_ok());
+        });
+    }
+
+    #[gpui::test]
+    async fn operation_errors_preserve_tree_state(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        let project_id = NodeId::new("proj:app");
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.rows = vec![Row {
+                id: project_id.clone(),
+                kind: NodeKind::Project,
+                name: "App".into(),
+                depth: 0,
+                has_children: true,
+                is_expanded: true,
+                has_error: false,
+                diagnostics: Vec::new(),
+                is_virtual: false,
+                is_linked: false,
+                physical_path: Some(PathBuf::from("/root/App/App.csproj")),
+            }];
+            panel.expanded = HashSet::from([project_id.clone()]);
+            panel.selected = Some(project_id.clone());
+            panel.active_operation = Some("Run App".into());
+
+            panel.report_operation_error("Mutation failed", "backend rejected the edit", cx);
+            panel.report_operation_error(
+                "Run App failed",
+                "the required build did not succeed",
+                cx,
+            );
+
+            let row_ids = panel
+                .rows
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(row_ids, vec![project_id.clone()]);
+            assert_eq!(panel.selected, Some(project_id.clone()));
+            assert_eq!(panel.expanded, HashSet::from([project_id]));
+            assert!(panel.active_operation.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn operation_errors_use_workspace_notifications(cx: &mut TestAppContext) {
+        init(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "App.sln": "" })).await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SolutionExplorer::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.report_operation_error("Build App failed", "detailed build failure", cx);
+        });
+
+        workspace.read_with(&cx, |workspace, _| {
+            assert!(workspace.notification_ids().contains(
+                &workspace::notifications::NotificationId::unique::<SolutionOperationError>()
+            ));
         });
     }
 }
