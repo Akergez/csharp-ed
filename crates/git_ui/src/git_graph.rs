@@ -20,11 +20,11 @@ use git::{
     repository::{InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs},
 };
 use gpui::{
-    Action, Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength,
-    DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent,
-    ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task, TextStyleRefinement,
-    WeakEntity, Window, actions, anchored, deferred, point, prelude::*, px,
+    Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem,
+    DefiniteLength, DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
+    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
+    TextStyleRefinement, WeakEntity, Window, actions, anchored, deferred, point, prelude::*, px,
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
@@ -38,7 +38,7 @@ use project::{
         Repository, RepositoryEvent, RepositoryId,
     },
 };
-use settings::{GitDateStyle, RegisterSetting, Settings};
+use settings::{GitDateStyle, IntoGpui as _, RegisterSetting, Settings};
 use smallvec::{SmallVec, smallvec};
 use std::{
     cell::Cell,
@@ -65,8 +65,8 @@ use ui::{
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
-    ItemNavHistory, ModalView, Workspace,
-    item::{Item, ItemEvent, TabTooltipContent},
+    ModalView, Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
 };
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
@@ -290,6 +290,8 @@ actions!(
         ScrollDown,
         /// Toggles the selected commit's changed files between flat and tree views.
         ToggleChangedFilesView,
+        /// Toggles the Git Graph panel.
+        ToggleFocus,
     ]
 );
 
@@ -311,12 +313,23 @@ fn timestamp_format() -> &'static [BorrowedFormatItem<'static>] {
 #[derive(Clone, Debug, RegisterSetting)]
 pub(crate) struct GitGraphSettings {
     pub date_style: GitDateStyle,
+    pub button: bool,
+    pub dock: DockPosition,
+    pub default_width: Pixels,
+    pub default_height: Pixels,
+    pub starts_open: bool,
 }
 
 impl Settings for GitGraphSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
+        let git_graph = content.git_graph.as_ref().unwrap();
         Self {
-            date_style: content.git_graph.as_ref().unwrap().date_style.unwrap(),
+            date_style: git_graph.date_style.unwrap(),
+            button: git_graph.button.unwrap(),
+            dock: git_graph.dock.unwrap().into(),
+            default_width: git_graph.default_width.unwrap().into_gpui(),
+            default_height: git_graph.default_height.unwrap().into_gpui(),
+            starts_open: git_graph.starts_open.unwrap(),
         }
     }
 }
@@ -771,28 +784,23 @@ impl GraphData {
 }
 
 pub fn init(cx: &mut App) {
-    workspace::register_serializable_item::<GitGraph>(cx);
-
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+        workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
+            workspace.toggle_panel_focus::<GitGraph>(window, cx);
+        });
+
         workspace.register_action_renderer(|div, workspace, window, cx| {
             div.when_some(
                 resolve_file_history_target(workspace, window, cx),
                 |div, (repo_id, log_source)| {
-                    let git_store = workspace.project().read(cx).git_store().clone();
                     let workspace = workspace.weak_handle();
 
                     div.on_action(move |_: &git::FileHistory, window, cx| {
-                        let git_store = git_store.clone();
+                        let log_source = log_source.clone();
                         workspace
                             .update(cx, |workspace, cx| {
-                                open_or_reuse_graph(
-                                    workspace,
-                                    repo_id,
-                                    git_store,
-                                    log_source.clone(),
-                                    None,
-                                    window,
-                                    cx,
+                                open_git_graph_panel(
+                                    workspace, repo_id, log_source, None, window, cx,
                                 );
                             })
                             .ok();
@@ -816,12 +824,9 @@ pub fn init(cx: &mut App) {
                                     };
                                     let selected_repo_id = repo.read(cx).id;
 
-                                    let git_store =
-                                        workspace.project().read(cx).git_store().clone();
-                                    open_or_reuse_graph(
+                                    open_git_graph_panel(
                                         workspace,
                                         selected_repo_id,
-                                        git_store,
                                         LogSource::All,
                                         None,
                                         window,
@@ -841,11 +846,9 @@ pub fn init(cx: &mut App) {
                                 };
                                 let selected_repo_id = repo.read(cx).id;
 
-                                let git_store = workspace.project().read(cx).git_store().clone();
-                                open_or_reuse_graph(
+                                open_git_graph_panel(
                                     workspace,
                                     selected_repo_id,
-                                    git_store,
                                     LogSource::All,
                                     Some(sha),
                                     window,
@@ -910,46 +913,28 @@ fn resolve_file_history_target(
     Some((repo.read(cx).id, LogSource::Path(repo_path)))
 }
 
-pub fn open_or_reuse_graph(
+/// Opens the Git Graph panel and switches it to the requested repository, log
+/// source and commit. The panel is a single instance per workspace, so every
+/// entry point reuses it instead of opening another view.
+pub fn open_git_graph_panel(
     workspace: &mut Workspace,
     repo_id: RepositoryId,
-    git_store: Entity<GitStore>,
     log_source: LogSource,
     sha: Option<String>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let existing = workspace.items_of_type::<GitGraph>(cx).find(|graph| {
-        let graph = graph.read(cx);
-        graph.repo_id == repo_id && graph.log_source == log_source
-    });
-
-    let git_graph = if let Some(existing) = existing {
-        workspace.activate_item(&existing, true, true, window, cx);
-        existing
-    } else {
-        let workspace_handle = workspace.weak_handle();
-        let git_graph = cx.new(|cx| {
-            GitGraph::new(
-                repo_id,
-                git_store,
-                workspace_handle,
-                Some(log_source),
-                window,
-                cx,
-            )
-        });
-        workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
-        git_graph
+    let Some(panel) = workspace.panel::<GitGraph>(cx) else {
+        return;
     };
-
-    if let Some(sha) = sha {
-        cx.defer(move |cx| {
-            git_graph.update(cx, |graph, cx| {
-                graph.select_commit_by_sha(sha.as_str(), cx);
-            });
+    workspace.open_panel::<GitGraph>(window, cx);
+    // The panel update runs deferred: entry points are dispatched from inside a
+    // workspace update, and switching repositories touches workspace state.
+    cx.defer(move |cx| {
+        panel.update(cx, |graph, cx| {
+            graph.show_repository(repo_id, log_source, sha, cx);
         });
-    }
+    });
 }
 
 fn lane_center_x(bounds: Bounds<Pixels>, lane: f32) -> Pixels {
@@ -1175,12 +1160,11 @@ pub struct GitGraph {
     selected_commit_message: Option<DetailPanelCommitMessage>,
     _selected_commit_message_task: Option<Task<()>>,
     commit_details_split_state: Entity<SplitState>,
-    repo_id: RepositoryId,
+    repo_id: Option<RepositoryId>,
     changed_files: Entity<ChangedFiles>,
     commit_details_metadata_collapsed: bool,
     commit_details_message_collapsed: bool,
     pending_select_sha: Option<Oid>,
-    nav_history: Option<ItemNavHistory>,
 }
 
 impl GitGraph {
@@ -1195,7 +1179,6 @@ impl GitGraph {
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
         self.context_menu = None;
-        cx.emit(ItemEvent::Edit);
         cx.notify();
     }
 
@@ -1339,48 +1322,12 @@ impl GitGraph {
         ColumnWidthConfig::explicit(widths)
     }
 
-    pub fn new(
-        repo_id: RepositoryId,
-        git_store: Entity<GitStore>,
-        workspace: WeakEntity<Workspace>,
-        log_source: Option<LogSource>,
-        window: &mut Window,
+    fn new_column_state(
+        log_source: &LogSource,
         cx: &mut Context<Self>,
-    ) -> Self {
-        let focus_handle = cx.focus_handle();
-        cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
-            .detach();
-
-        let accent_colors = cx.theme().accents();
-        let graph = GraphData::new(accent_colors_count(accent_colors));
-        let log_source = log_source.unwrap_or_default();
-        let log_order = LogOrder::default();
-
-        cx.subscribe(&git_store, |this, _, event, cx| match event {
-            GitStoreEvent::RepositoryUpdated(updated_repo_id, repo_event, _) => {
-                if this.repo_id == *updated_repo_id {
-                    if let Some(repository) = this.get_repository(cx) {
-                        this.on_repository_event(repository, repo_event, cx);
-                    }
-                }
-            }
-            _ => {}
-        })
-        .detach();
-
-        let search_editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Search commits…", window, cx);
-            editor
-        });
-
-        let table_interaction_state = cx.new(|cx| {
-            let mut state = TableInteractionState::new(cx);
-            state.focus_handle = state.focus_handle.tab_index(1).tab_stop(true);
-            state
-        });
-
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
+    ) -> (Entity<RedistributableColumnsState>, TableRow<bool>) {
+        let is_path_history = matches!(log_source, LogSource::Path(_));
+        let column_widths = if is_path_history {
             cx.new(|_cx| {
                 RedistributableColumnsState::new(
                     4,
@@ -1414,12 +1361,57 @@ impl GitGraph {
         };
         let column_visibility = TableRow::from_element(
             false,
-            if matches!(log_source, LogSource::Path(_)) {
+            if is_path_history {
                 TABLE_COLUMN_COUNT
             } else {
                 GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
             },
         );
+        (column_widths, column_visibility)
+    }
+
+    pub fn new(
+        repo_id: Option<RepositoryId>,
+        git_store: Entity<GitStore>,
+        workspace: WeakEntity<Workspace>,
+        log_source: Option<LogSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
+            .detach();
+
+        let accent_colors = cx.theme().accents();
+        let graph = GraphData::new(accent_colors_count(accent_colors));
+        let log_source = log_source.unwrap_or_default();
+        let log_order = LogOrder::default();
+
+        cx.subscribe(&git_store, |this, _, event, cx| match event {
+            GitStoreEvent::RepositoryUpdated(updated_repo_id, repo_event, _) => {
+                if this.repo_id == Some(*updated_repo_id) {
+                    if let Some(repository) = this.get_repository(cx) {
+                        this.on_repository_event(repository, repo_event, cx);
+                    }
+                }
+            }
+            _ => {}
+        })
+        .detach();
+
+        let search_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Search commits…", window, cx);
+            editor
+        });
+
+        let table_interaction_state = cx.new(|cx| {
+            let mut state = TableInteractionState::new(cx);
+            state.focus_handle = state.focus_handle.tab_index(1).tab_stop(true);
+            state
+        });
+
+        let (column_widths, column_visibility) = Self::new_column_state(&log_source, cx);
         let mut row_height = Self::row_height(window, cx);
         let mut was_date_style = GitGraphSettings::get_global(cx).date_style;
         let mut was_date_format = ProjectSettings::get_global(cx).git.date_format.clone();
@@ -1495,7 +1487,6 @@ impl GitGraph {
             commit_details_metadata_collapsed: false,
             commit_details_message_collapsed: false,
             pending_select_sha: None,
-            nav_history: None,
         };
 
         this.fetch_initial_graph_data(cx);
@@ -1610,7 +1601,8 @@ impl GitGraph {
 
     fn get_repository(&self, cx: &App) -> Option<Entity<Repository>> {
         let git_store = self.git_store.read(cx);
-        git_store.repositories().get(&self.repo_id).cloned()
+        let repo_id = self.repo_id?;
+        git_store.repositories().get(&repo_id).cloned()
     }
 
     /// Checks whether a ref name from git's `%D` decoration
@@ -1904,7 +1896,6 @@ impl GitGraph {
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
         self.clear_selection();
-        cx.emit(ItemEvent::Edit);
         cx.notify();
     }
 
@@ -2085,7 +2076,6 @@ impl GitGraph {
         });
 
         self.search_state.state = QueryState::Confirmed((query, search_task));
-        cx.emit(ItemEvent::Edit);
     }
 
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2158,7 +2148,6 @@ impl GitGraph {
         });
 
         if self.selected_commit_sha == Some(sha) {
-            cx.emit(ItemEvent::Edit);
             cx.notify();
             return;
         }
@@ -2191,7 +2180,6 @@ impl GitGraph {
             }
         }));
 
-        cx.emit(ItemEvent::Edit);
         cx.notify();
     }
 
@@ -2304,17 +2292,50 @@ impl GitGraph {
     }
 
     pub fn set_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
-        if repo_id != self.repo_id
+        if Some(repo_id) != self.repo_id
             && self
                 .git_store
                 .read(cx)
                 .repositories()
                 .contains_key(&repo_id)
         {
-            self.repo_id = repo_id;
+            self.repo_id = Some(repo_id);
             self.clear_selection();
             self.invalidate_state(cx);
+            self.fetch_initial_graph_data(cx);
         }
+    }
+
+    /// Switches this panel to another repository and log source, optionally
+    /// selecting a commit. The workspace keeps a single Git Graph panel, so
+    /// every entry point reuses it instead of opening another view.
+    pub fn show_repository(
+        &mut self,
+        repo_id: RepositoryId,
+        log_source: LogSource,
+        sha: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let source_changed = self.log_source != log_source;
+        if self.repo_id != Some(repo_id) || source_changed {
+            self.repo_id = Some(repo_id);
+            if source_changed {
+                self.log_source = log_source;
+                let (column_widths, column_visibility) =
+                    Self::new_column_state(&self.log_source, cx);
+                self.column_widths = column_widths;
+                self.column_visibility = column_visibility;
+            }
+            self.clear_selection();
+            self.reset_changed_files(cx);
+            self.invalidate_state(cx);
+            self.fetch_initial_graph_data(cx);
+        }
+
+        if let Some(sha) = sha {
+            self.select_commit_by_sha(sha.as_str(), cx);
+        }
+        cx.notify();
     }
 
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
@@ -2606,11 +2627,9 @@ impl GitGraph {
         cx.notify();
     }
 
-    fn toggle_column_visibility(&mut self, col_idx: usize, cx: &mut Context<Self>) {
+    fn toggle_column_visibility(&mut self, col_idx: usize, _cx: &mut Context<Self>) {
         if let Some(slot) = self.column_visibility.as_mut_slice().get_mut(col_idx) {
             *slot = !*slot;
-            // Column visibility is persisted per item, so schedule a workspace serialization.
-            cx.emit(ItemEvent::Edit);
         }
     }
 
@@ -4369,7 +4388,6 @@ impl Render for GitGraph {
             .on_action(cx.listener(|this, _: &ToggleCaseSensitive, _window, cx| {
                 this.search_state.case_sensitive = !this.search_state.case_sensitive;
                 this.search_state.state.next_state();
-                cx.emit(ItemEvent::Edit);
                 cx.notify();
             }))
             .child(
@@ -4394,7 +4412,7 @@ impl Render for GitGraph {
     }
 }
 
-impl EventEmitter<ItemEvent> for GitGraph {}
+impl EventEmitter<PanelEvent> for GitGraph {}
 
 impl Focusable for GitGraph {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -4402,488 +4420,102 @@ impl Focusable for GitGraph {
     }
 }
 
-impl Item for GitGraph {
-    type Event = ItemEvent;
+const GIT_GRAPH_PANEL_KEY: &str = "GitGraph";
 
-    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::GitGraph))
-    }
-
-    fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
-        let repo_name = self.get_repository(cx).and_then(|repo| {
-            repo.read(cx)
-                .work_directory_abs_path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-        });
-        let path_history_path = match &self.log_source {
-            LogSource::Path(path) => Some(path.as_unix_str().to_string()),
-            _ => None,
-        };
-
-        Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
-            move |_, _| {
-                v_flex()
-                    .child(Label::new(if path_history_path.is_some() {
-                        "Path History"
-                    } else {
-                        "Git Graph"
-                    }))
-                    .when_some(path_history_path.clone(), |this, path| {
-                        this.child(Label::new(path).color(Color::Muted).size(LabelSize::Small))
-                    })
-                    .when_some(repo_name.clone(), |this, name| {
-                        this.child(Label::new(name).color(Color::Muted).size(LabelSize::Small))
-                    })
-                    .into_any_element()
-            }
-        }))))
-    }
-
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        if let LogSource::Path(path) = &self.log_source {
-            return path
-                .as_ref()
-                .file_name()
-                .map(|name| SharedString::from(name.to_string()))
-                .unwrap_or_else(|| SharedString::from(path.as_unix_str().to_string()));
-        }
-
-        self.get_repository(cx)
-            .and_then(|repo| {
-                repo.read(cx)
-                    .work_directory_abs_path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-            })
-            .map_or_else(|| "Git Graph".into(), |name| SharedString::from(name))
-    }
-
-    fn show_toolbar(&self) -> bool {
-        false
-    }
-
-    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
-        f(*event)
-    }
-
-    fn deactivated(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(nav_history) = self.nav_history.as_mut() {
-            nav_history.push::<()>(None, None, cx);
-        }
-    }
-
-    fn set_nav_history(
-        &mut self,
-        nav_history: ItemNavHistory,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        self.nav_history = Some(nav_history);
-    }
-}
-
-impl workspace::SerializableItem for GitGraph {
-    fn serialized_item_kind() -> &'static str {
+impl Panel for GitGraph {
+    fn persistent_name() -> &'static str {
         "GitGraph"
     }
 
-    fn cleanup(
-        workspace_id: workspace::WorkspaceId,
-        alive_items: Vec<workspace::ItemId>,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> Task<gpui::Result<()>> {
-        workspace::delete_unloaded_items(
-            alive_items,
-            workspace_id,
-            "git_graphs",
-            &persistence::GitGraphsDb::global(cx),
-            cx,
+    fn panel_key() -> &'static str {
+        GIT_GRAPH_PANEL_KEY
+    }
+
+    fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search_state.editor.read(cx).focus_handle(cx)
+    }
+
+    fn position(&self, _: &Window, cx: &App) -> DockPosition {
+        GitGraphSettings::get_global(cx).dock
+    }
+
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        matches!(
+            position,
+            DockPosition::Left | DockPosition::Bottom | DockPosition::Right
         )
     }
 
-    fn deserialize(
-        project: Entity<project::Project>,
-        workspace: WeakEntity<Workspace>,
-        workspace_id: workspace::WorkspaceId,
-        item_id: workspace::ItemId,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<gpui::Result<Entity<Self>>> {
-        let db = persistence::GitGraphsDb::global(cx);
-        let Some((
-            repo_work_path,
-            log_source_type,
-            log_source_value,
-            log_order,
-            selected_sha,
-            search_query,
-            search_case_sensitive,
-            hidden_columns,
-        )) = db.get_git_graph(item_id, workspace_id).ok().flatten()
-        else {
-            return Task::ready(Err(anyhow::anyhow!("No git graph to deserialize")));
+    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
         };
-
-        let state = persistence::SerializedGitGraphState {
-            log_source_type,
-            log_source_value,
-            log_order,
-            selected_sha,
-            search_query,
-            search_case_sensitive,
-            hidden_columns,
-        };
-
-        let window_handle = window.window_handle();
-        let project = project.read(cx);
-        let git_store = project.git_store().clone();
-        let wait = project.wait_for_initial_scan(cx);
-
-        cx.spawn(async move |cx| {
-            wait.await;
-
-            cx.update_window(window_handle, |_, window, cx| {
-                let path = repo_work_path.as_path();
-
-                let repositories = git_store.read(cx).repositories();
-                let repo_id = repositories.iter().find_map(|(&repo_id, repo)| {
-                    if repo.read(cx).snapshot().work_directory_abs_path.as_ref() == path {
-                        Some(repo_id)
-                    } else {
-                        None
-                    }
-                });
-
-                let Some(repo_id) = repo_id else {
-                    return Err(anyhow::anyhow!("Repository not found for path: {:?}", path));
-                };
-
-                let log_source = persistence::deserialize_log_source(&state);
-                let log_order = persistence::deserialize_log_order(&state);
-
-                let git_graph = cx.new(|cx| {
-                    let mut graph =
-                        GitGraph::new(repo_id, git_store, workspace, Some(log_source), window, cx);
-                    graph.log_order = log_order;
-
-                    if let Some(sha) = &state.selected_sha {
-                        graph.select_commit_by_sha(sha.as_str(), cx);
-                    }
-
-                    graph
-                });
-
-                git_graph.update(cx, |graph, cx| {
-                    if let Some(bits) = state.hidden_columns {
-                        let cols = graph.column_visibility.cols();
-                        let mask = persistence::deserialize_hidden_columns(
-                            bits,
-                            persistence::hidden_column_bits(&graph.log_source),
-                        );
-                        // Never restore an all-hidden mask (e.g. from corrupt data); the UI
-                        // guarantees at least one column stays visible.
-                        if mask.iter().any(|is_hidden| !is_hidden) {
-                            graph.column_visibility = TableRow::from_vec(mask, cols);
-                        }
-                    }
-
-                    graph.search_state.case_sensitive =
-                        state.search_case_sensitive.unwrap_or(false);
-
-                    if let Some(query) = &state.search_query
-                        && !query.is_empty()
-                    {
-                        graph
-                            .search_state
-                            .editor
-                            .update(cx, |editor, cx| editor.set_text(query.as_str(), window, cx));
-                        graph.search(query.clone().into(), cx);
-                    }
-                });
-
-                Ok(git_graph)
-            })?
-        })
+        let fs = workspace.read(cx).app_state().fs.clone();
+        settings::update_settings_file(fs, cx, move |settings, _| {
+            settings.git_graph.get_or_insert_default().dock = Some(position.into());
+        });
     }
 
-    fn serialize(
-        &mut self,
-        workspace: &mut Workspace,
-        item_id: workspace::ItemId,
-        _closing: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Task<gpui::Result<()>>> {
-        let workspace_id = workspace.database_id()?;
-        let repo = self.get_repository(cx)?;
-        let repo_working_path = repo
-            .read(cx)
-            .snapshot()
-            .work_directory_abs_path
-            .to_string_lossy()
-            .to_string();
-
-        let selected_sha = self
-            .selected_entry_idx
-            .and_then(|idx| self.graph_data.commits.get(idx))
-            .map(|commit| commit.data.sha.to_string());
-
-        let search_query = self.search_state.editor.read(cx).text(cx);
-        let search_query = if search_query.is_empty() {
-            None
-        } else {
-            Some(search_query)
-        };
-
-        let log_source_type = Some(persistence::serialize_log_source_type(&self.log_source));
-        let log_source_value = persistence::serialize_log_source_value(&self.log_source);
-        let log_order = Some(persistence::serialize_log_order(&self.log_order));
-        let search_case_sensitive = Some(self.search_state.case_sensitive);
-        let hidden_columns = Some(persistence::serialize_hidden_columns(
-            self.column_visibility.as_slice(),
-            persistence::hidden_column_bits(&self.log_source),
-        ));
-
-        let db = persistence::GitGraphsDb::global(cx);
-        Some(cx.background_spawn(async move {
-            db.save_git_graph(
-                item_id,
-                workspace_id,
-                repo_working_path,
-                log_source_type,
-                log_source_value,
-                log_order,
-                selected_sha,
-                search_query,
-                search_case_sensitive,
-                hidden_columns,
-            )
-            .await
-        }))
-    }
-
-    fn should_serialize(&self, event: &Self::Event) -> bool {
-        match event {
-            ItemEvent::UpdateTab | ItemEvent::Edit => true,
-            _ => false,
+    fn default_size(&self, window: &Window, cx: &App) -> Pixels {
+        let settings = GitGraphSettings::get_global(cx);
+        match self.position(window, cx) {
+            DockPosition::Bottom => settings.default_height,
+            _ => settings.default_width,
         }
+    }
+
+    fn icon(&self, _: &Window, cx: &App) -> Option<IconName> {
+        GitGraphSettings::get_global(cx)
+            .button
+            .then_some(IconName::GitGraph)
+    }
+
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some("Git Graph")
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn starts_open(&self, _: &Window, cx: &App) -> bool {
+        GitGraphSettings::get_global(cx).starts_open
+    }
+
+    fn activation_priority(&self) -> u32 {
+        4
+    }
+
+    fn hide_button_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
+        Some(workspace::HideStatusItem::new(|settings| {
+            settings.git_graph.get_or_insert_default().button = Some(false);
+        }))
     }
 }
 
-mod persistence {
-    use std::{path::PathBuf, str::FromStr};
-
-    use db::{
-        query,
-        sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
-        sqlez_macros::sql,
-    };
-    use git::{
-        Oid,
-        repository::{LogOrder, LogSource, RepoPath},
-    };
-    use workspace::WorkspaceDb;
-
-    pub struct GitGraphsDb(ThreadSafeConnection);
-
-    impl Domain for GitGraphsDb {
-        const NAME: &str = stringify!(GitGraphsDb);
-
-        const MIGRATIONS: &[&str] = &[
-            sql!(
-                CREATE TABLE git_graphs (
-                    workspace_id INTEGER,
-                    item_id INTEGER UNIQUE,
-                    is_open INTEGER DEFAULT FALSE,
-
-                    PRIMARY KEY(workspace_id, item_id),
-                    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-                    ON DELETE CASCADE
-                ) STRICT;
-            ),
-            sql!(
-                ALTER TABLE git_graphs ADD COLUMN repo_working_path TEXT;
-            ),
-            sql!(
-                ALTER TABLE git_graphs ADD COLUMN log_source_type TEXT;
-                ALTER TABLE git_graphs ADD COLUMN log_source_value TEXT;
-                ALTER TABLE git_graphs ADD COLUMN log_order TEXT;
-                ALTER TABLE git_graphs ADD COLUMN selected_sha TEXT;
-                ALTER TABLE git_graphs ADD COLUMN search_query TEXT;
-                ALTER TABLE git_graphs ADD COLUMN search_case_sensitive INTEGER;
-            ),
-            sql!(
-                ALTER TABLE git_graphs ADD COLUMN hidden_columns INTEGER;
-            ),
-        ];
-    }
-
-    db::static_connection!(GitGraphsDb, [WorkspaceDb]);
-
-    pub const LOG_SOURCE_ALL: i32 = 0;
-    pub const LOG_SOURCE_BRANCH: i32 = 1;
-    pub const LOG_SOURCE_SHA: i32 = 2;
-    pub const LOG_SOURCE_PATH: i32 = 3;
-
-    pub const LOG_ORDER_DATE: i32 = 0;
-    pub const LOG_ORDER_TOPO: i32 = 1;
-    pub const LOG_ORDER_AUTHOR_DATE: i32 = 2;
-    pub const LOG_ORDER_REVERSE: i32 = 3;
-
-    pub fn serialize_log_source_type(log_source: &LogSource) -> i32 {
-        match log_source {
-            LogSource::All => LOG_SOURCE_ALL,
-            LogSource::Branch(_) => LOG_SOURCE_BRANCH,
-            LogSource::Sha(_) => LOG_SOURCE_SHA,
-            LogSource::Path(_) => LOG_SOURCE_PATH,
-        }
-    }
-
-    pub fn serialize_log_source_value(log_source: &LogSource) -> Option<String> {
-        match log_source {
-            LogSource::All => None,
-            LogSource::Branch(branch) => Some(branch.to_string()),
-            LogSource::Sha(oid) => Some(oid.to_string()),
-            LogSource::Path(path) => Some(path.as_unix_str().to_string()),
-        }
-    }
-
-    pub fn serialize_log_order(log_order: &LogOrder) -> i32 {
-        match log_order {
-            LogOrder::DateOrder => LOG_ORDER_DATE,
-            LogOrder::TopoOrder => LOG_ORDER_TOPO,
-            LogOrder::AuthorDateOrder => LOG_ORDER_AUTHOR_DATE,
-            LogOrder::ReverseChronological => LOG_ORDER_REVERSE,
-        }
-    }
-
-    pub fn deserialize_log_source(state: &SerializedGitGraphState) -> LogSource {
-        match state.log_source_type {
-            Some(LOG_SOURCE_ALL) => LogSource::All,
-            Some(LOG_SOURCE_BRANCH) => state
-                .log_source_value
-                .as_ref()
-                .map(|v| LogSource::Branch(v.clone().into()))
-                .unwrap_or_default(),
-            Some(LOG_SOURCE_SHA) => state
-                .log_source_value
-                .as_ref()
-                .and_then(|v| Oid::from_str(v).ok())
-                .map(LogSource::Sha)
-                .unwrap_or_default(),
-            Some(LOG_SOURCE_PATH) => state
-                .log_source_value
-                .as_ref()
-                .and_then(|v| RepoPath::new(v).ok())
-                .map(LogSource::Path)
-                .unwrap_or_default(),
-            None | Some(_) => LogSource::default(),
-        }
-    }
-
-    pub fn deserialize_log_order(state: &SerializedGitGraphState) -> LogOrder {
-        match state.log_order {
-            Some(LOG_ORDER_DATE) => LogOrder::DateOrder,
-            Some(LOG_ORDER_TOPO) => LogOrder::TopoOrder,
-            Some(LOG_ORDER_AUTHOR_DATE) => LogOrder::AuthorDateOrder,
-            Some(LOG_ORDER_REVERSE) => LogOrder::ReverseChronological,
-            _ => LogOrder::default(),
-        }
-    }
-
-    /// The bit each display column's hidden flag is stored in, indexed by display column.
-    /// The refs column uses bit 5 for backward compatibility with previously saved masks.
-    pub fn hidden_column_bits(log_source: &LogSource) -> &'static [usize] {
-        match log_source {
-            LogSource::Path(_) => &[0, 1, 2, 3],
-            _ => &[5, 0, 1, 2, 3, 4],
-        }
-    }
-
-    /// Packs the per-column visibility mask (in display order) into a bitmask using
-    /// `column_bits` from [`hidden_column_bits`], so it fits in a single integer database
-    /// column regardless of column count.
-    pub fn serialize_hidden_columns(hidden: &[bool], column_bits: &[usize]) -> i32 {
-        hidden.iter().zip(column_bits).fold(
-            0,
-            |bits, (&is_hidden, &bit)| {
-                if is_hidden { bits | (1 << bit) } else { bits }
-            },
-        )
-    }
-
-    /// Inverse of [`serialize_hidden_columns`]. Bits not listed in `column_bits` are ignored,
-    /// and unset bits default to visible, so a mask saved before a column existed shows it.
-    pub fn deserialize_hidden_columns(bits: i32, column_bits: &[usize]) -> Vec<bool> {
-        column_bits
-            .iter()
-            .map(|&bit| bits & (1 << bit) != 0)
-            .collect()
-    }
-
-    #[derive(Debug, Default, Clone)]
-    pub struct SerializedGitGraphState {
-        pub log_source_type: Option<i32>,
-        pub log_source_value: Option<String>,
-        pub log_order: Option<i32>,
-        pub selected_sha: Option<String>,
-        pub search_query: Option<String>,
-        pub search_case_sensitive: Option<bool>,
-        pub hidden_columns: Option<i32>,
-    }
-
-    impl GitGraphsDb {
-        query! {
-            pub async fn save_git_graph(
-                item_id: workspace::ItemId,
-                workspace_id: workspace::WorkspaceId,
-                repo_working_path: String,
-                log_source_type: Option<i32>,
-                log_source_value: Option<String>,
-                log_order: Option<i32>,
-                selected_sha: Option<String>,
-                search_query: Option<String>,
-                search_case_sensitive: Option<bool>,
-                hidden_columns: Option<i32>
-            ) -> Result<()> {
-                INSERT OR REPLACE INTO git_graphs(
-                    item_id, workspace_id, repo_working_path,
-                    log_source_type, log_source_value, log_order,
-                    selected_sha, search_query, search_case_sensitive,
-                    hidden_columns
+impl GitGraph {
+    pub async fn load(
+        workspace: WeakEntity<Workspace>,
+        mut cx: AsyncWindowContext,
+    ) -> anyhow::Result<Entity<Self>> {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let project = workspace.project().clone();
+            let git_store = project.read(cx).git_store().clone();
+            let repo_id = project
+                .read(cx)
+                .active_repository(cx)
+                .map(|repository| repository.read(cx).id);
+            cx.new(|cx| {
+                GitGraph::new(
+                    repo_id,
+                    git_store,
+                    workspace.weak_handle(),
+                    None,
+                    window,
+                    cx,
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            }
-        }
-
-        query! {
-            pub fn get_git_graph(
-                item_id: workspace::ItemId,
-                workspace_id: workspace::WorkspaceId
-            ) -> Result<Option<(
-                PathBuf,
-                Option<i32>,
-                Option<String>,
-                Option<i32>,
-                Option<String>,
-                Option<String>,
-                Option<bool>,
-                Option<i32>
-            )>> {
-                SELECT
-                    repo_working_path,
-                    log_source_type,
-                    log_source_value,
-                    log_order,
-                    selected_sha,
-                    search_query,
-                    search_case_sensitive,
-                    hidden_columns
-                FROM git_graphs
-                WHERE item_id = ? AND workspace_id = ?
-            }
-        }
+            })
+        })
     }
 }
 
@@ -4914,6 +4546,10 @@ impl GitGraph {
 
     pub fn log_source_for_test(&self) -> &LogSource {
         &self.log_source
+    }
+
+    pub fn repo_id_for_test(&self) -> Option<RepositoryId> {
+        self.repo_id
     }
 }
 
@@ -5705,7 +5341,7 @@ mod tests {
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace,
                 None,
@@ -5884,7 +5520,7 @@ mod tests {
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace,
                 None,
@@ -6218,7 +5854,7 @@ mod tests {
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                first_repository.read(cx).id,
+                Some(first_repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -6351,6 +5987,18 @@ mod tests {
                 });
             })
             .expect("workspace window should be available");
+        workspace_window
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace();
+                workspace.update(cx, |workspace, cx| {
+                    let git_store = workspace.project().read(cx).git_store().clone();
+                    let weak_workspace = workspace.weak_handle();
+                    let graph = cx
+                        .new(|cx| GitGraph::new(None, git_store, weak_workspace, None, window, cx));
+                    workspace.add_panel(graph, window, cx);
+                });
+            })
+            .expect("workspace window should be available");
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
 
@@ -6373,10 +6021,11 @@ mod tests {
         cx.run_until_parked();
 
         workspace.read_with(cx, |workspace, cx| {
-            let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
-            assert_eq!(graphs.len(), 1);
+            let graph = workspace
+                .panel::<GitGraph>(cx)
+                .expect("git graph panel should be registered");
             assert_eq!(
-                graphs[0].read(cx).log_source,
+                graph.read(cx).log_source,
                 LogSource::Path(tracked1_repo_path.clone())
             );
         });
@@ -6400,10 +6049,11 @@ mod tests {
         cx.run_until_parked();
 
         workspace.read_with(cx, |workspace, cx| {
-            let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
-            assert_eq!(graphs.len(), 1);
+            let graph = workspace
+                .panel::<GitGraph>(cx)
+                .expect("git graph panel should be registered");
             assert_eq!(
-                graphs[0].read(cx).log_source,
+                graph.read(cx).log_source,
                 LogSource::Path(tracked1_repo_path.clone())
             );
         });
@@ -6476,15 +6126,13 @@ mod tests {
         cx.run_until_parked();
 
         workspace.read_with(cx, |workspace, cx| {
-            let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
-            assert_eq!(graphs.len(), 2);
-            let latest = graphs
-                .into_iter()
-                .max_by_key(|graph| graph.entity_id())
-                .expect("expected a git graph");
+            let graph = workspace
+                .panel::<GitGraph>(cx)
+                .expect("git graph panel should be registered");
             assert_eq!(
-                latest.read(cx).log_source,
-                LogSource::Path(tracked2_repo_path)
+                graph.read(cx).log_source,
+                LogSource::Path(tracked2_repo_path),
+                "the single panel switches to the newly requested log source"
             );
         });
     }
@@ -6517,6 +6165,21 @@ mod tests {
         });
         let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
 
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                None,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(git_graph.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
         // A project diff is a `ProjectDiff` item wrapping a `SplittableEditor`, not
         // an `Editor` itself, so resolving the file-history target must go through
         // `act_as` rather than a direct downcast of the active item.
@@ -6537,296 +6200,13 @@ mod tests {
         cx.run_until_parked();
 
         workspace.read_with(cx, |workspace, cx| {
-            let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
+            let graph = workspace
+                .panel::<GitGraph>(cx)
+                .expect("git graph panel should be registered");
             assert_eq!(
-                graphs.len(),
-                1,
-                "dispatching FileHistory from a project diff should open a git graph"
-            );
-            assert_eq!(
-                graphs[0].read(cx).log_source,
-                LogSource::Path(tracked_repo_path)
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn test_serialized_state_roundtrip(_cx: &mut TestAppContext) {
-        use persistence::SerializedGitGraphState;
-
-        let path = RepoPath::new(&"src/main.rs").unwrap();
-        let sha = Oid::from_bytes(&[0xab; 20]).unwrap();
-
-        let state = SerializedGitGraphState {
-            log_source_type: Some(persistence::LOG_SOURCE_PATH),
-            log_source_value: Some("src/main.rs".to_string()),
-            log_order: Some(persistence::LOG_ORDER_TOPO),
-            selected_sha: Some(sha.to_string()),
-            search_query: Some("fix bug".to_string()),
-            search_case_sensitive: Some(true),
-            hidden_columns: None,
-        };
-
-        assert_eq!(
-            persistence::deserialize_log_source(&state),
-            LogSource::Path(path)
-        );
-        assert!(matches!(
-            persistence::deserialize_log_order(&state),
-            LogOrder::TopoOrder
-        ));
-        assert_eq!(
-            state.selected_sha.as_deref(),
-            Some(sha.to_string()).as_deref()
-        );
-        assert_eq!(state.search_query.as_deref(), Some("fix bug"));
-        assert_eq!(state.search_case_sensitive, Some(true));
-
-        let all_state = SerializedGitGraphState {
-            log_source_type: Some(persistence::LOG_SOURCE_ALL),
-            log_source_value: None,
-            log_order: Some(persistence::LOG_ORDER_DATE),
-            selected_sha: None,
-            search_query: None,
-            search_case_sensitive: None,
-            hidden_columns: None,
-        };
-        assert_eq!(
-            persistence::deserialize_log_source(&all_state),
-            LogSource::All
-        );
-        assert!(matches!(
-            persistence::deserialize_log_order(&all_state),
-            LogOrder::DateOrder
-        ));
-
-        let branch_state = SerializedGitGraphState {
-            log_source_type: Some(persistence::LOG_SOURCE_BRANCH),
-            log_source_value: Some("refs/heads/main".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            persistence::deserialize_log_source(&branch_state),
-            LogSource::Branch("refs/heads/main".into())
-        );
-
-        let sha_state = SerializedGitGraphState {
-            log_source_type: Some(persistence::LOG_SOURCE_SHA),
-            log_source_value: Some(sha.to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            persistence::deserialize_log_source(&sha_state),
-            LogSource::Sha(sha)
-        );
-
-        let empty_state = SerializedGitGraphState::default();
-        assert_eq!(
-            persistence::deserialize_log_source(&empty_state),
-            LogSource::All
-        );
-        assert!(matches!(
-            persistence::deserialize_log_order(&empty_state),
-            LogOrder::DateOrder
-        ));
-    }
-
-    #[gpui::test]
-    fn test_hidden_columns_bitmask_roundtrip(_cx: &mut TestAppContext) {
-        let graph_bits = persistence::hidden_column_bits(&LogSource::All);
-        let path_bits =
-            persistence::hidden_column_bits(&LogSource::Path(RepoPath::new(&"file.txt").unwrap()));
-
-        let mask = [true, false, true, false, true, false];
-        let bits = persistence::serialize_hidden_columns(&mask, graph_bits);
-        assert_eq!(
-            persistence::deserialize_hidden_columns(bits, graph_bits),
-            mask.to_vec()
-        );
-
-        let mask = [false, true, false, true];
-        let bits = persistence::serialize_hidden_columns(&mask, path_bits);
-        assert_eq!(
-            persistence::deserialize_hidden_columns(bits, path_bits),
-            mask.to_vec()
-        );
-
-        assert_eq!(
-            persistence::serialize_hidden_columns(&[false; 6], graph_bits),
-            0
-        );
-        assert_eq!(
-            persistence::deserialize_hidden_columns(0, path_bits),
-            vec![false; 4]
-        );
-
-        // Masks saved before the refs column existed stored
-        // `[graph, description, date, author, commit]` in bits 0-4. They must keep hiding the
-        // same columns, and the refs column defaults to visible.
-        let legacy_bits_hiding_graph_and_date = 0b00101;
-        assert_eq!(
-            persistence::deserialize_hidden_columns(legacy_bits_hiding_graph_and_date, graph_bits),
-            vec![false, true, false, true, false, false]
-        );
-    }
-
-    #[gpui::test]
-    async fn test_git_graph_state_persists_across_serialization_roundtrip(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            Path::new("/project"),
-            json!({
-                ".git": {},
-                "file.txt": "content",
-            }),
-        )
-        .await;
-
-        let mut rng = StdRng::seed_from_u64(99);
-        let commits = generate_random_commit_dag(&mut rng, 20, false);
-        fs.set_graph_commits(Path::new("/project/.git"), commits.clone());
-
-        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        cx.run_until_parked();
-
-        let repository = project.read_with(cx, |project, cx| {
-            project
-                .active_repository(cx)
-                .expect("should have a repository")
-        });
-
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
-            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
-        });
-        let workspace_weak =
-            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
-
-        let git_graph = cx.new_window_entity(|window, cx| {
-            GitGraph::new(
-                repository.read(cx).id,
-                project.read(cx).git_store().clone(),
-                workspace_weak.clone(),
-                None,
-                window,
-                cx,
-            )
-        });
-        cx.run_until_parked();
-
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(800.)),
-            |_, _| git_graph.clone().into_any_element(),
-        );
-        cx.run_until_parked();
-
-        let commit_count = git_graph.read_with(&*cx, |graph, _| graph.graph_data.commits.len());
-        assert!(commit_count > 0, "graph should have loaded commits, got 0");
-
-        let target_sha = commits[5].sha;
-        git_graph.update(cx, |graph, _| {
-            graph.selected_entry_idx = Some(5);
-        });
-
-        let selected_sha = git_graph.read_with(&*cx, |graph, _| {
-            graph
-                .selected_entry_idx
-                .and_then(|idx| graph.graph_data.commits.get(idx))
-                .map(|c| c.data.sha.to_string())
-        });
-        assert_eq!(selected_sha, Some(target_sha.to_string()));
-
-        let item_id = workspace::ItemId::from(999_u64);
-        let workspace_db = cx.read(|cx| workspace::WorkspaceDb::global(cx));
-        let workspace_id = workspace_db
-            .next_id()
-            .await
-            .expect("should create workspace id");
-        let db = cx.read(|cx| persistence::GitGraphsDb::global(cx));
-        // Hide the "Refs" and "Date" columns.
-        let hidden_columns = persistence::serialize_hidden_columns(
-            &[true, false, false, true, false, false],
-            persistence::hidden_column_bits(&LogSource::All),
-        );
-        db.save_git_graph(
-            item_id,
-            workspace_id,
-            "/project".to_string(),
-            Some(persistence::LOG_SOURCE_ALL),
-            None,
-            Some(persistence::LOG_ORDER_DATE),
-            selected_sha.clone(),
-            Some("some query".to_string()),
-            Some(true),
-            Some(hidden_columns),
-        )
-        .await
-        .expect("save should succeed");
-
-        let restored_graph = cx
-            .update(|window, cx| {
-                <GitGraph as workspace::SerializableItem>::deserialize(
-                    project.clone(),
-                    workspace_weak,
-                    workspace_id,
-                    item_id,
-                    window,
-                    cx,
-                )
-            })
-            .await
-            .expect("deserialization should succeed");
-        cx.run_until_parked();
-
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(800.)),
-            |_, _| restored_graph.clone().into_any_element(),
-        );
-        cx.run_until_parked();
-
-        let restored_commit_count =
-            restored_graph.read_with(&*cx, |graph, _| graph.graph_data.commits.len());
-        assert_eq!(
-            restored_commit_count, commit_count,
-            "restored graph should have the same number of commits"
-        );
-
-        restored_graph.read_with(&*cx, |graph, _| {
-            assert_eq!(
-                graph.log_source,
-                LogSource::All,
-                "log_source should be restored"
-            );
-
-            let restored_selected_sha = graph
-                .selected_entry_idx
-                .and_then(|idx| graph.graph_data.commits.get(idx))
-                .map(|c| c.data.sha.to_string());
-            assert_eq!(
-                restored_selected_sha, selected_sha,
-                "selected commit should be restored via pending_select_sha"
-            );
-
-            assert_eq!(
-                graph.search_state.case_sensitive, true,
-                "search case sensitivity should be restored"
-            );
-
-            assert_eq!(
-                graph.column_visibility.as_slice(),
-                &[true, false, false, true, false, false],
-                "hidden columns should be restored"
-            );
-        });
-
-        restored_graph.read_with(&*cx, |graph, cx| {
-            let editor_text = graph.search_state.editor.read(cx).text(cx);
-            assert_eq!(
-                editor_text, "some query",
-                "search query text should be restored in editor"
+                graph.read(cx).log_source,
+                LogSource::Path(tracked_repo_path),
+                "dispatching FileHistory from a project diff should switch the git graph panel"
             );
         });
     }
@@ -6923,7 +6303,7 @@ mod tests {
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7021,7 +6401,7 @@ mod tests {
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7133,7 +6513,7 @@ mod tests {
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7227,7 +6607,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7312,7 +6692,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7355,7 +6735,7 @@ mod tests {
             let repository_id = repository.read(cx).id;
             let git_store = project.read(cx).git_store().clone();
             let workspace = WeakEntity::new_invalid();
-            GitGraph::new(repository_id, git_store, workspace, None, window, cx)
+            GitGraph::new(Some(repository_id), git_store, workspace, None, window, cx)
         });
         cx.run_until_parked();
 
@@ -7438,7 +6818,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7516,7 +6896,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7614,7 +6994,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7682,7 +7062,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7787,7 +7167,7 @@ mod tests {
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace.downgrade(),
                 None,
@@ -7796,7 +7176,7 @@ mod tests {
             )
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+            workspace.add_panel(git_graph.clone(), window, cx);
         });
         cx.run_until_parked();
 
@@ -7810,10 +7190,9 @@ mod tests {
         cx.run_until_parked();
 
         workspace.update_in(cx, |workspace, window, cx| {
-            open_or_reuse_graph(
+            open_git_graph_panel(
                 workspace,
                 repository.read(cx).id,
-                project.read(cx).git_store().clone(),
                 LogSource::All,
                 Some(first_sha.to_string()),
                 window,
@@ -7828,7 +7207,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_go_back_from_commit_view_returns_to_git_graph(cx: &mut TestAppContext) {
+    async fn test_opening_a_commit_view_keeps_the_git_graph_panel(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -7900,7 +7279,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace.downgrade(),
                 None,
@@ -7909,7 +7288,7 @@ mod tests {
             )
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+            workspace.add_panel(git_graph.clone(), window, cx);
         });
         cx.run_until_parked();
 
@@ -7934,19 +7313,14 @@ mod tests {
             );
         });
 
-        pane.update_in(cx, |pane, window, cx| {
-            pane.navigate_backward(&Default::default(), window, cx);
-        });
-        cx.run_until_parked();
-
-        pane.read_with(cx, |pane, _cx| {
-            let active_git_graph = pane
-                .active_item()
-                .and_then(|item| item.downcast::<GitGraph>());
+        workspace.read_with(cx, |workspace, cx| {
+            let graph = workspace
+                .panel::<GitGraph>(cx)
+                .expect("git graph panel should stay registered");
             assert_eq!(
-                active_git_graph,
-                Some(git_graph.clone()),
-                "Go Back from the commit diff view should return to the Git Graph view"
+                graph.read(cx).selected_entry_idx,
+                Some(0),
+                "the panel keeps its selection while the commit view is open"
             );
         });
     }
@@ -7987,7 +7361,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -7998,7 +7372,7 @@ mod tests {
         cx.run_until_parked();
 
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+            workspace.add_panel(git_graph.clone(), window, cx);
         });
         cx.run_until_parked();
 
@@ -8038,13 +7412,17 @@ mod tests {
             (graph.visible_row_count(window, cx) / 2).max(1)
         });
 
-        cx.dispatch_action(ScrollDown);
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.scroll_down(&ScrollDown, window, cx);
+        });
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.selected_entry_idx, Some(scroll_step));
         });
 
-        cx.dispatch_action(ScrollUp);
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.scroll_up(&ScrollUp, window, cx);
+        });
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.selected_entry_idx, Some(0));
@@ -8074,7 +7452,9 @@ mod tests {
             assert_eq!(graph.selected_entry_idx, Some(9));
         });
 
-        cx.dispatch_action(ScrollDown);
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.scroll_down(&ScrollDown, window, cx);
+        });
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.selected_entry_idx, Some(9));
@@ -8213,7 +7593,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -8222,7 +7602,7 @@ mod tests {
             )
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+            workspace.add_panel(git_graph.clone(), window, cx);
         });
         cx.run_until_parked();
 
@@ -8349,7 +7729,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -8358,7 +7738,7 @@ mod tests {
             )
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+            workspace.add_panel(git_graph.clone(), window, cx);
         });
         cx.run_until_parked();
 
@@ -8475,7 +7855,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -8562,7 +7942,7 @@ mod tests {
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -8686,7 +8066,7 @@ mod tests {
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
-                repository.read(cx).id,
+                Some(repository.read(cx).id),
                 project.read(cx).git_store().clone(),
                 workspace_weak,
                 None,
@@ -8725,5 +8105,272 @@ mod tests {
                 .map(|m| m.message.entity_id());
             assert_eq!(message_entity_id, new_entity_id);
         });
+    }
+
+    #[gpui::test]
+    fn git_graph_settings_default_to_a_bottom_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        cx.update(|cx| {
+            let settings = GitGraphSettings::get_global(cx);
+            assert_eq!(settings.dock, DockPosition::Bottom);
+            assert!(settings.button);
+            assert!(!settings.starts_open);
+            assert_eq!(settings.default_height, px(320.));
+            assert_eq!(settings.default_width, px(480.));
+        });
+    }
+
+    #[gpui::test]
+    async fn git_graph_panel_defaults_to_the_bottom_dock_and_accepts_every_dock(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                None,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(git_graph.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = workspace
+                .panel::<GitGraph>(cx)
+                .expect("git graph panel should be registered");
+            let panel = panel.read(cx);
+            assert_eq!(panel.position(window, cx), DockPosition::Bottom);
+            assert!(panel.position_is_valid(DockPosition::Left));
+            assert!(panel.position_is_valid(DockPosition::Right));
+            assert!(panel.position_is_valid(DockPosition::Bottom));
+            assert_eq!(panel.default_size(window, cx), px(320.));
+            assert!(panel.icon(window, cx).is_some());
+            assert_eq!(panel.icon_tooltip(window, cx), Some("Git Graph"));
+        });
+    }
+
+    #[gpui::test]
+    async fn opening_the_graph_without_a_repository_leaves_the_panel_untouched(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({ "file.txt": "content" }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                None,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(git_graph.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(Open), cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(cx, |graph, _| {
+            assert!(
+                graph.repo_id.is_none(),
+                "without an active repository the panel must not switch"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn show_repository_switches_log_source_and_selects_commit(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+
+        let first_sha = Oid::from_bytes(&[1; 20]).expect("valid commit SHA");
+        let second_sha = Oid::from_bytes(&[2; 20]).expect("valid commit SHA");
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![
+                Arc::new(InitialGraphCommitData {
+                    sha: second_sha,
+                    parents: smallvec![first_sha],
+                    ref_names: vec!["HEAD -> main".into()],
+                }),
+                Arc::new(InitialGraphCommitData {
+                    sha: first_sha,
+                    parents: smallvec![],
+                    ref_names: Vec::new(),
+                }),
+            ],
+        );
+        fs.set_commit_data(
+            Path::new("/project/.git"),
+            [first_sha, second_sha].map(|sha| {
+                (
+                    CommitData {
+                        sha,
+                        parents: smallvec![],
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 1_700_000_000,
+                        subject: "Commit subject".into(),
+                        message: "Commit message".into(),
+                    },
+                    false,
+                )
+            }),
+        );
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository_id = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+                .read(cx)
+                .id
+        });
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                None,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(git_graph.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.update(cx, |graph, cx| {
+            graph.show_repository(
+                repository_id,
+                LogSource::All,
+                Some(first_sha.to_string()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.repo_id, Some(repository_id));
+            assert_eq!(graph.log_source, LogSource::All);
+            assert_eq!(selected_row_sha(graph), Some(first_sha));
+            assert_eq!(
+                graph.column_visibility.cols(),
+                GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
+            );
+        });
+
+        let path_source = LogSource::Path(RepoPath::new(&"file.txt").unwrap());
+        git_graph.update(cx, |graph, cx| {
+            graph.show_repository(repository_id, path_source.clone(), None, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.log_source, path_source);
+            assert_eq!(
+                graph.selected_entry_idx, None,
+                "switching the log source clears the selection"
+            );
+            assert_eq!(graph.column_visibility.cols(), TABLE_COLUMN_COUNT);
+        });
+    }
+
+    #[gpui::test]
+    async fn toggling_focus_opens_the_git_graph_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({ ".git": {}, "file.txt": "content" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                None,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(git_graph.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        let bottom_dock = workspace.read_with(cx, |workspace, _| workspace.bottom_dock().clone());
+        assert!(
+            !bottom_dock.read_with(cx, |dock, _| dock.is_open()),
+            "the panel starts closed"
+        );
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(ToggleFocus), cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            bottom_dock.read_with(cx, |dock, _| dock.is_open()),
+            "the panel button must open the git graph panel"
+        );
     }
 }

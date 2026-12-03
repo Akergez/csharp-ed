@@ -843,6 +843,26 @@ pub struct GitGraphSettingsContent {
     ///
     /// Default: absolute
     pub date_style: Option<GitDateStyle>,
+    /// Whether to show the Git Graph panel button in the status bar.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Where to dock the Git Graph panel.
+    ///
+    /// Default: bottom
+    pub dock: Option<DockPosition>,
+    /// Default width of the Git Graph panel in pixels.
+    ///
+    /// Default: 480
+    pub default_width: Option<PixelSetting>,
+    /// Default height of the Git Graph panel in pixels.
+    ///
+    /// Default: 320
+    pub default_height: Option<PixelSetting>,
+    /// Whether the Git Graph panel should open on startup.
+    ///
+    /// Default: false
+    pub starts_open: Option<bool>,
 }
 
 #[derive(

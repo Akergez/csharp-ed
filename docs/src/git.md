@@ -59,6 +59,23 @@ The colored bars in the gutter that show added, modified, and deleted lines can 
 
 Zed wraps commit messages at 72 characters (a Git convention). To change this, search for "Git Commit" in Settings and adjust **Preferred Line Length**.
 
+## Git Graph
+
+The Git Graph shows the commit history of the active repository as a graph, with
+the changed files of the selected commit beside it.
+
+Git Graph is a dockable panel, not an editor tab. It opens in the bottom dock by
+default; click the Git Graph icon in the status bar or use
+{#action git_graph::ToggleFocus} to open and close it. Go to **Panels > Git Graph**
+to change **Git Graph Dock** to `left`, `right` or `bottom`, or drag the panel
+between docks.
+
+The workspace has a single Git Graph panel: opening it again for another
+repository, another file history, or a specific commit switches the existing
+panel instead of creating a second one. {#action git_graph::Open},
+{#action git_graph::OpenAtCommit}, **Show in Git Graph** in a commit's context
+menu and {#action git::FileHistory} all open the panel.
+
 ## Project Diff
 
 You can see all of the changes captured by Git in Zed by opening the Project Diff ({#kb git::Diff}), accessible via the {#action git::Diff} action in the Command Palette or the Git Panel.

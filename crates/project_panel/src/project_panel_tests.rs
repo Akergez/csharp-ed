@@ -296,6 +296,12 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
         workspace.update(cx, |workspace, cx| {
             let project_panel = ProjectPanel::new(workspace, window, cx);
             workspace.add_panel(project_panel.clone(), window, cx);
+            let git_store = workspace.project().read(cx).git_store().clone();
+            let weak_workspace = workspace.weak_handle();
+            let git_graph = cx.new(|cx| {
+                git_ui::git_graph::GitGraph::new(None, git_store, weak_workspace, None, window, cx)
+            });
+            workspace.add_panel(git_graph, window, cx);
             project_panel
         })
     });
@@ -346,12 +352,11 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
     cx.run_until_parked();
 
     workspace.read_with(&*cx, |workspace, cx| {
-        let graphs = workspace
-            .items_of_type::<git_ui::git_graph::GitGraph>(cx)
-            .collect::<Vec<_>>();
-        assert_eq!(graphs.len(), 1);
+        let graph = workspace
+            .panel::<git_ui::git_graph::GitGraph>(cx)
+            .expect("git graph panel should be registered");
         assert_eq!(
-            graphs[0].read(cx).log_source_for_test(),
+            graph.read(cx).log_source_for_test(),
             &LogSource::Path(project_panel_repo_path)
         );
     });
@@ -430,6 +435,12 @@ async fn test_file_history_action_does_not_fall_back_to_editor_when_focused_proj
         workspace.update(cx, |workspace, cx| {
             let project_panel = ProjectPanel::new(workspace, window, cx);
             workspace.add_panel(project_panel.clone(), window, cx);
+            let git_store = workspace.project().read(cx).git_store().clone();
+            let weak_workspace = workspace.weak_handle();
+            let git_graph = cx.new(|cx| {
+                git_ui::git_graph::GitGraph::new(None, git_store, weak_workspace, None, window, cx)
+            });
+            workspace.add_panel(git_graph, window, cx);
             project_panel
         })
     });
@@ -480,11 +491,12 @@ async fn test_file_history_action_does_not_fall_back_to_editor_when_focused_proj
     cx.run_until_parked();
 
     workspace.read_with(&*cx, |workspace, cx| {
-        assert_eq!(
-            workspace
-                .items_of_type::<git_ui::git_graph::GitGraph>(cx)
-                .count(),
-            0
+        let graph = workspace
+            .panel::<git_ui::git_graph::GitGraph>(cx)
+            .expect("git graph panel should be registered");
+        assert!(
+            graph.read(cx).repo_id_for_test().is_none(),
+            "a selection without a git repository must not switch the git graph panel"
         );
     });
 }

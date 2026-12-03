@@ -7270,6 +7270,33 @@ Each adapter accepts optional `binary`, `args`, and `env` fields to customize ho
 
 See the [debugger page](../debugger.md) for more information about debugging support within Zed.
 
+## Git Graph
+
+- Description: Setting to customize the behavior of the Git Graph panel.
+- Setting: `git_graph`
+- Default:
+
+```json [settings]
+{
+  "git_graph": {
+    "date_style": "absolute",
+    "button": true,
+    "dock": "bottom",
+    "default_width": 480,
+    "default_height": 320,
+    "starts_open": false
+  }
+}
+```
+
+**Options**
+
+- `button`: Whether to show the Git Graph panel button in the status bar.
+- `dock`: Where to dock the Git Graph panel. Can be `"left"`, `"right"` or `"bottom"`.
+- `default_width`: Default width of the panel in the left and right docks.
+- `default_height`: Default height of the panel in the bottom dock.
+- `starts_open`: Whether the panel opens on startup.
+
 ## Git Panel
 
 - Description: Setting to customize the behavior of the git panel.

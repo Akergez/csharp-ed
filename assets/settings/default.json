@@ -1108,6 +1108,16 @@
   "git_graph": {
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
+    // Whether to show the Git Graph panel button in the status bar.
+    "button": true,
+    // Where to dock the Git Graph panel. Can be 'left', 'right' or 'bottom'.
+    "dock": "bottom",
+    // Default width of the Git Graph panel.
+    "default_width": 480,
+    // Default height of the Git Graph panel.
+    "default_height": 320,
+    // Whether the Git Graph panel should open on startup.
+    "starts_open": false,
   },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.

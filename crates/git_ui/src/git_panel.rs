@@ -3089,14 +3089,12 @@ impl GitPanel {
             return;
         };
         let repository_id = repository.read(cx).id;
-        let git_store = self.project.read(cx).git_store().clone();
         self.workspace
             .update(cx, |workspace, cx| {
                 for entry in entries {
-                    crate::git_graph::open_or_reuse_graph(
+                    crate::git_graph::open_git_graph_panel(
                         workspace,
                         repository_id,
-                        git_store.clone(),
                         LogSource::Path(entry.repo_path),
                         None,
                         window,
@@ -11569,6 +11567,16 @@ mod tests {
             );
         });
 
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let git_store = workspace.project().read(cx).git_store().clone();
+            let weak_workspace = workspace.weak_handle();
+            let graph = cx.new(|cx| {
+                crate::git_graph::GitGraph::new(None, git_store, weak_workspace, None, window, cx)
+            });
+            workspace.add_panel(graph, window, cx);
+        });
+        cx.run_until_parked();
+
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.open_diff(&menu::Confirm, window, cx);
         });
@@ -11581,11 +11589,12 @@ mod tests {
 
         workspace.read_with(&cx, |workspace, cx| {
             assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 2);
-            assert_eq!(
-                workspace
-                    .items_of_type::<crate::git_graph::GitGraph>(cx)
-                    .count(),
-                2
+            let graph = workspace
+                .panel::<crate::git_graph::GitGraph>(cx)
+                .expect("git graph panel should be registered");
+            assert!(
+                matches!(graph.read(cx).log_source_for_test(), LogSource::Path(_)),
+                "the single panel switches to the last requested file history"
             );
         });
     }
